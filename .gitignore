@@ -1,0 +1,6 @@
+target/
+out/
+*.exe
+*.key
+*.pfx
+khort-data/

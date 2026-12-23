@@ -1,0 +1,8 @@
+uk Файли, папки, текст і буфер обміну між ПК напряму, без хмари
+en Files, folders, text and the clipboard between PCs, straight and without a cloud
+uk ПК знаходять одне одного в мережі, а поза нею через Bluetooth або власний Wi-Fi
+en PCs find each other on the network, and outside it over Bluetooth or their own Wi-Fi
+uk Усе зашифровано, новий пристрій звіряють за шестизначним кодом
+en Everything is encrypted, a new device is checked with a six-digit code
+uk Програма сама перевіряє оновлення й може встановлювати їх без вас
+en The app checks for updates by itself and can install them for you

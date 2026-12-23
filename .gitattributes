@@ -1,0 +1,9 @@
+* text=auto
+*.sh text eol=lf
+*.py text eol=lf
+assets/news.txt text eol=lf
+assets/update.pub text eol=lf
+*.rgba binary
+*.ttf binary
+*.png binary
+*.ico binary

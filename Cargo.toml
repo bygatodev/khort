@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = ["crates/khort-core", "app"]
+exclude = ["vendor/eframe", "crates/setup", "crates/key"]
+[workspace.package]
+version = "0.9.1"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["gato"]
+# Копія eframe з Шибки: пробує й старіші версії OpenGL.
+[patch.crates-io]
+eframe = { path = "vendor/eframe" }
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true

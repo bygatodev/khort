@@ -1,15 +1,17 @@
-<p align="center"><img src="assets/logo.svg" width="112" alt=""></p>
+<p align="center"><img src="assets/logo.svg" width="128" alt=""></p>
 <h1 align="center">khort</h1>
 <p align="center">Send files, text and the clipboard between Windows PCs. No cloud, no account.<br><a href="README.uk.md">Українською</a></p>
 <p align="center"><a href="https://github.com/bygatodev/khort/releases/latest/download/khort-setup.exe"><img src="docs/download.png" width="380" alt="Download khort for Windows"></a><br><a href="https://github.com/bygatodev/khort/releases">What's new and all versions</a></p>
 
 ![khort with devices on the network](docs/devices.png)
 
-| Compare the code once | Choose what to accept | Everything in a small window |
-| --- | --- | --- |
-| ![](docs/code.png) | ![](docs/request.png) | ![](docs/small.png) |
+| **Compare the code once, then PCs connect by themselves** | **Choose which files to accept** |
+| --- | --- |
+| ![](docs/code.png) | ![](docs/request.png) |
+| **See the speed, the route and the time left** | **Everything in a small window next to the clock** |
+| ![](docs/progress.png) | ![](docs/small.png) |
 
-*Khort* (хорт) is Ukrainian for a greyhound: small, light and fast.
+*Khort* (хорт, a rough "h" as in Scottish "loch") is Ukrainian for a greyhound: small, light and fast.
 
 The interface is in English and Ukrainian. It follows the Windows language and can be switched in settings.
 
@@ -30,21 +32,42 @@ Tested on two real PCs over Wi-Fi. Direct connection without a shared network is
 
 ## Install
 
-Download `khort-setup.exe` from the [latest release](https://github.com/bygatodev/khort/releases/latest) and run it. Administrator rights are not needed; Windows asks for them once if you let the installer open the firewall. Windows 10 and 11, 64-bit.
+All files are in the [latest release](https://github.com/bygatodev/khort/releases/latest). Windows 10 and 11, 64-bit.
 
-There is also a portable version: unpack the zip and run `khort.exe`.
+| Version | File | How |
+| --- | --- | --- |
+| Installer | `khort-setup.exe` | Run it. Administrator rights are not needed; Windows asks for them once if you let the installer open the firewall |
+| Portable | `khort-portable-….zip` | Unpack and run `khort.exe`. Settings stay in the same folder |
 
-The program is not signed yet, so Windows SmartScreen may show a warning. If you would rather not trust a ready-made file, build it from source as described below.
+Install khort on both PCs. On the first transfer compare the code on the two screens, and that is all the setup there is.
 
-## Security and privacy
+The program is not signed with a paid certificate yet, so SmartScreen may show a warning. If you would rather not trust a ready-made file, build it from source as described below.
+
+## Controls
+
+| Action | How |
+| --- | --- |
+| Send files | Drop them on a device, or right-click them in Explorer |
+| Send what is selected in Explorer | Ctrl+Alt+S |
+| Send the clipboard from any program | Ctrl+Alt+V |
+| Open khort | Ctrl+Alt+K |
+| Send copied files or text from the khort window | Ctrl+V |
+| Trust, rename, group, wake up | The ••• button next to a device |
+
+The three global shortcuts can be changed or removed in settings.
+
+## Updates
+
+Once a day the program asks GitHub whether there is a new version. This is its only connection to the internet: nothing about you, your files or your devices is sent. You can turn the check off in settings, or let khort install updates by itself while its window is hidden. A downloaded installer runs only if it is signed with the author's key, which is not kept on GitHub.
+
+## Security
 
 - Everything between PCs is encrypted with TLS 1.3, and each PC is recognised by its own key
 - Before the first transfer to a new device you can compare a six-digit code on both screens. This rules out someone in the middle
 - New devices always ask for permission. After three refusals in a row a stranger is ignored for five minutes
 - The key, trusted devices, history and queue are encrypted for your Windows account (the portable version keeps them unencrypted next to the program)
 - Clipboard contents are never written to disk
-- No servers, no telemetry. The only connection to the internet is a daily check for a new version on GitHub, which can be turned off
-- An update installs only if it is signed with the author's key, which is not kept on GitHub
+- No servers and no telemetry
 
 LocalSend uses its own protocol, where devices are not verified with a code. Turn it on only on a network you trust.
 

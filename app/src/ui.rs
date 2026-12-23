@@ -866,7 +866,7 @@ impl App {
         h.0 = h.0.shrink2(vec2(0.0, 2.0));
         if icon_button(ui, h.right(32.0), Ic::Sync, tr("Шукати знову"), DIM) { self.e.refresh(); self.devices_at = None; self.say(tr("Шукаю пристрої")); }
         h.right(6.0);
-        if button_z(ui, h.right(94.0), tr("Додати за IP"), Look::Plain, true, 12.5) { self.modal = Modal::Ip { text: String::new(), busy: false, err: String::new() }; }
+        if button_z(ui, h.right(102.0), tr("Додати за IP"), Look::Plain, true, 12.5) { self.modal = Modal::Ip { text: String::new(), busy: false, err: String::new() }; }
         h.right(6.0);
         if r.width() > 520.0 {
             if cfg!(windows) && button_z(ui, h.right(112.0), tr("Точка доступу"), Look::Plain, true, 12.5) {

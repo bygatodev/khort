@@ -8,7 +8,7 @@ description = "Вікно встановлення khort"
 [workspace]
 [dependencies]
 eframe = { version = "0.33", default-features = false, features = ["glow", "x11"] }
-egui = { version = "0.33", default-features = false }
+egui = { version = "0.38", default-features = false }
 rfd = "0.15"
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"

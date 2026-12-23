@@ -127,7 +127,7 @@ default-features = false
 version = "0.2.11"
 
 [dependencies.egui]
-version = "0.33.3"
+version = "0.38.1"
 features = ["bytemuck"]
 default-features = false
 

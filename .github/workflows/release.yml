@@ -30,4 +30,4 @@ jobs:
         run: |
           cd out
           gh release create "v$V" --draft --target "$GITHUB_SHA" --title "khort $V" --notes-file notes.md \
-            khort-setup.exe khort-portable-*.zip khort-setup.txt SHA256SUMS.txt
+            khort-setup.exe khort-portable.zip khort-setup.txt SHA256SUMS.txt

@@ -1,7 +1,8 @@
 <p align="center"><img src="assets/logo.svg" width="128" alt=""></p>
 <h1 align="center">khort</h1>
 <p align="center">Send files, text and the clipboard between Windows PCs. No cloud, no account.<br><a href="README.uk.md">Українською</a></p>
-<p align="center"><a href="https://github.com/bygatodev/khort/releases/latest/download/khort-setup.exe"><img src="docs/download.png" width="380" alt="Download khort for Windows"></a><br><a href="https://github.com/bygatodev/khort/releases">What's new and all versions</a></p>
+<p align="center"><a href="https://github.com/bygatodev/khort/releases/latest/download/khort-setup.exe"><img src="docs/download.png" width="380" alt="Download khort for Windows"></a> <a href="https://github.com/bygatodev/khort/releases/latest/download/khort-portable.zip"><img src="docs/get-portable.png" width="380" alt="Download the portable version"></a></p>
+<p align="center"><a href="#install">How to install</a> · <a href="https://github.com/bygatodev/khort/releases">What's new and all versions</a></p>
 
 ![khort with devices on the network](docs/devices.png)
 
@@ -36,8 +37,8 @@ All files are in the [latest release](https://github.com/bygatodev/khort/release
 
 | Version | File | How |
 | --- | --- | --- |
-| Installer | `khort-setup.exe` | Run it. Administrator rights are not needed; Windows asks for them once if you let the installer open the firewall |
-| Portable | `khort-portable-….zip` | Unpack and run `khort.exe`. Settings stay in the same folder |
+| Installer | [khort-setup.exe](https://github.com/bygatodev/khort/releases/latest/download/khort-setup.exe) | Run it. Administrator rights are not needed; Windows asks for them once if you let the installer open the firewall |
+| Portable | [khort-portable.zip](https://github.com/bygatodev/khort/releases/latest/download/khort-portable.zip) | Unpack and run `khort.exe`. Settings stay in the same folder |
 
 Install khort on both PCs. On the first transfer compare the code on the two screens, and that is all the setup there is.
 

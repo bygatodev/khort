@@ -14,7 +14,7 @@ if not re.fullmatch(r"((uk|en) .+\n?)+", news): sys.exit("assets/news.txt: ко�
 exe = (OUT / "khort-setup.exe").read_bytes()
 sha = lambda b: hashlib.sha256(b).hexdigest()
 (OUT / "khort-setup.txt").write_text(f"khort-update 1\nversion {version}\nsize {len(exe)}\nsha256 {sha(exe)}\n{news}\n", "utf-8", newline="\n")
-z = OUT / f"khort-portable-{version}.zip"
+z = OUT / "khort-portable.zip"
 with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED) as a:
     a.write(OUT / "khort.exe", "khort/khort.exe")
     a.writestr("khort/khort.portable", "")

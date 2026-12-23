@@ -1,7 +1,8 @@
 <p align="center"><img src="assets/logo.svg" width="128" alt=""></p>
 <h1 align="center">Хорт</h1>
 <p align="center">Файли, текст і буфер обміну між ПК на Windows. Без хмари й облікових записів.<br><a href="README.md">In English</a></p>
-<p align="center"><a href="https://github.com/bygatodev/khort/releases/latest/download/khort-setup.exe"><img src="docs/download.uk.png" width="380" alt="Завантажити Хорт для Windows"></a><br><a href="https://github.com/bygatodev/khort/releases">Що нового та всі версії</a></p>
+<p align="center"><a href="https://github.com/bygatodev/khort/releases/latest/download/khort-setup.exe"><img src="docs/download.uk.png" width="380" alt="Завантажити Хорт для Windows"></a> <a href="https://github.com/bygatodev/khort/releases/latest/download/khort-portable.zip"><img src="docs/get-portable.uk.png" width="380" alt="Завантажити портативну версію"></a></p>
+<p align="center"><a href="#встановлення">Як встановити</a> · <a href="https://github.com/bygatodev/khort/releases">Що нового та всі версії</a></p>
 
 ![Хорт із пристроями в мережі](docs/devices.uk.png)
 
@@ -34,8 +35,8 @@
 
 | Версія | Файл | Як |
 | --- | --- | --- |
-| Інсталятор | `khort-setup.exe` | Запустіть. Права адміністратора не потрібні; Windows спитає про них один раз, якщо дозволите інсталятору відкрити брандмауер |
-| Портативна | `khort-portable-….zip` | Розпакуйте й запустіть `khort.exe`. Налаштування лишаються в тій самій теці |
+| Інсталятор | [khort-setup.exe](https://github.com/bygatodev/khort/releases/latest/download/khort-setup.exe) | Запустіть. Права адміністратора не потрібні; Windows спитає про них один раз, якщо дозволите інсталятору відкрити брандмауер |
+| Портативна | [khort-portable.zip](https://github.com/bygatodev/khort/releases/latest/download/khort-portable.zip) | Розпакуйте й запустіть `khort.exe`. Налаштування лишаються в тій самій теці |
 
 Встановіть Хорт на обидва ПК. Під час першої передачі звірте код на двох екранах, і більше нічого налаштовувати не треба.
 

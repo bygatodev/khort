@@ -248,6 +248,11 @@ impl EpiIntegration {
             self.can_drag_window = true;
         }
 
+        if let WindowEvent::KeyboardInput { event: k, .. } = event {
+            if k.state == ElementState::Pressed && !k.repeat && k.physical_key == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyV) && egui_winit.egui_input().modifiers.command {
+                crate::PASTE.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
         egui_winit.on_window_event(window, event)
     }
 

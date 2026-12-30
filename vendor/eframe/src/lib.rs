@@ -162,6 +162,9 @@ pub use {egui_glow, glow};
 #[cfg(feature = "wgpu")]
 pub use {egui_wgpu, wgpu};
 
+/// khort: натиснуто Ctrl+V (Cmd+V). egui повідомляє лише про текст, а в буфері буває й малюнок.
+pub static PASTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 mod epi;
 
 // Re-export everything in `epi` so `eframe` users don't have to care about what `epi` is:

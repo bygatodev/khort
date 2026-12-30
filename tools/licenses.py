@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Збирає LICENSES.txt: ліцензії всіх бібліотек, що входять у khort.exe та khort-setup.exe для Windows.
+"""Збирає LICENSES.txt: ліцензії всіх бібліотек, що входять у khort для Windows, Linux, Android і Mac та в інсталятор.
 Запускати після зміни залежностей: python3 tools/licenses.py"""
 import json, pathlib, subprocess, sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-TARGET = "x86_64-pc-windows-gnu"
 found = {}
-for manifest, start in (("Cargo.toml", "khort"), ("crates/setup/Cargo.toml", "khort-setup")):
-    m = json.loads(subprocess.run(["cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", TARGET, "--manifest-path", ROOT / manifest], check=True, capture_output=True).stdout)
+W = "x86_64-pc-windows-gnu"
+for manifest, start, target in (("Cargo.toml", "khort", W), ("crates/setup/Cargo.toml", "khort-setup", W), ("Cargo.toml", "khort", "x86_64-unknown-linux-gnu"), ("Cargo.toml", "khort", "aarch64-apple-darwin"), ("android/Cargo.toml", "khort-android", "aarch64-linux-android")):
+    m = json.loads(subprocess.run(["cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", target, "--manifest-path", ROOT / manifest], check=True, capture_output=True).stdout)
     packages = {p["id"]: p for p in m["packages"]}
     nodes = {n["id"]: n for n in m["resolve"]["nodes"]}
     todo, seen = [i for i, p in packages.items() if p["name"] == start], set()

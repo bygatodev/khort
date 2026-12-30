@@ -66,7 +66,26 @@ pub fn ctrl_v() -> bool {
     now && !WAS.swap(now, SeqCst) || { WAS.store(now, SeqCst); false }
 }
 /// Хід передачі на кнопці панелі задач і в підказці значка біля годинника. None: нічого не йде.
+/// Windows каже про кожну зміну адрес: тоді список адаптерів не треба перечитувати щотри секунди.
+pub fn watch_nets() {
+    #[link(name = "iphlpapi")]
+    extern "system" { fn NotifyAddrChange(handle: *mut isize, overlapped: *const core::ffi::c_void) -> u32; }
+    std::thread::spawn(|| {
+        // Без події й структури виклик просто чекає на зміну.
+        while unsafe { NotifyAddrChange(std::ptr::null_mut(), std::ptr::null()) } == 0 {
+            khort_core::stir(true);
+            // Мережа піднімається в кілька кроків.
+            std::thread::sleep(Duration::from_millis(1500));
+            khort_core::stir(true);
+        }
+        khort_core::stir(false);
+    });
+    khort_core::stir(true);
+}
 pub fn show_progress(p: Option<(u64, u64)>, tray: isize, tip: &str) {
+    // Нічого не змінилось: Провідник не чіпаємо.
+    static LAST: Mutex<Option<(Option<(u64, u64)>, isize, String)>> = Mutex::new(None);
+    { let mut g = LAST.lock().unwrap(); let now = Some((p, tray, tip.to_string())); if *g == now { return; } *g = now; }
     thread_local!(static BAR: Option<ITaskbarList3> = { mta(); unsafe { CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER).ok() } });
     BAR.with(|b| if let Some(b) = b { unsafe { match p { Some((d, t)) => { let _ = b.SetProgressValue(wnd(), d, t.max(1)); } None => { let _ = b.SetProgressState(wnd(), TBPF_NOPROGRESS); } } } });
     if tray == 0 { return; }
@@ -77,6 +96,7 @@ pub fn show_progress(p: Option<(u64, u64)>, tray: isize, tip: &str) {
 /// Прибирає значок біля годинника перед виходом.
 pub fn tray_off(tray: isize) { if tray != 0 { let n = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: HWND(tray as *mut _), uID: 1, ..Default::default() }; unsafe { let _ = Shell_NotifyIconW(NIM_DELETE, &n); } } }
 /// Не засинати, поки триває передача. Викликати частіше, ніж раз на хвилину.
+pub fn battery() -> bool { unsafe { let mut s = Default::default(); windows::Win32::System::Power::GetSystemPowerStatus(&mut s).is_ok() && s.BatteryFlag & 128 == 0 && s.BatteryFlag != 255 } }
 pub fn stay_awake() { unsafe { let _ = windows::Win32::System::Power::SetThreadExecutionState(windows::Win32::System::Power::ES_SYSTEM_REQUIRED); } }
 /// Файли, виділені у вікні Провідника, яке зараз попереду.
 pub fn selected() -> Vec<PathBuf> {
@@ -105,7 +125,18 @@ fn wnd() -> HWND { HWND(WND.load(SeqCst) as *mut _) }
 /// Приховане вікно не малюється, тож показуємо його напряму, а не через egui.
 pub fn show() { if WND.load(SeqCst) != 0 { unsafe { let _ = ShowWindow(wnd(), SW_SHOW); let _ = ShowWindow(wnd(), SW_RESTORE); let _ = SetForegroundWindow(wnd()); } } }
 pub fn hide() { unsafe { let _ = ShowWindow(wnd(), SW_HIDE); } }
-/// Робоча частина екрана без панелі задач, у пікселях.
+/// Робоча частина того монітора, де лежить смуга заголовка вікна (x, y, ширина). None: там уже немає екрана.
+pub fn area_at(x: i32, y: i32, w: i32) -> Option<[i32; 4]> {
+    use windows::Win32::{Foundation::RECT, Graphics::Gdi::*};
+    let r = RECT { left: x + 20, top: y + 4, right: x + (w - 20).max(40), bottom: y + 30 };
+    unsafe {
+        let m = MonitorFromRect(&r, MONITOR_DEFAULTTONULL);
+        let mut i = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if m.is_invalid() || !GetMonitorInfoW(m, &mut i).as_bool() { return None; }
+        Some([i.rcWork.left, i.rcWork.top, i.rcWork.right, i.rcWork.bottom])
+    }
+}
+/// Робоча частина головного екрана без панелі задач, у пікселях.
 pub fn work_area() -> Option<[i32; 4]> {
     let mut r = windows::Win32::Foundation::RECT::default();
     unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut r as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).ok()?; }
@@ -156,7 +187,10 @@ fn file_uri(p: &Path) -> String {
     o
 }
 /// open: файл для кнопки «Відкрити», folder: тека. stay: лишається, доки не закриють.
-pub fn toast(title: &str, text: &str, open: Option<&Path>, folder: Option<&Path>, stay: bool, sound: bool) {
+pub fn toast(title: &str, text: &str, open: Option<&Path>, folder: Option<&Path>, stay: bool, sound: bool) { toast_with(title, text, open, folder, stay, sound, None) }
+/// Натиснули на сповіщення: go.
+pub fn toast_go(title: &str, text: &str, stay: bool, sound: bool, go: Option<Box<dyn Fn() + Send>>) { toast_with(title, text, None, None, stay, sound, go) }
+fn toast_with(title: &str, text: &str, open: Option<&Path>, folder: Option<&Path>, stay: bool, sound: bool, go: Option<Box<dyn Fn() + Send>>) {
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
     let act = |t: &str, p: &Path| format!(r#"<action activationType="protocol" content="{}" arguments="{}"/>"#, esc(t), esc(&file_uri(p)));
@@ -171,25 +205,65 @@ pub fn toast(title: &str, text: &str, open: Option<&Path>, folder: Option<&Path>
         let _ = (|| -> windows::core::Result<()> {
             let d = XmlDocument::new()?;
             d.LoadXml(&HSTRING::from(xml))?;
-            ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from("gato.khort"))?.Show(&ToastNotification::CreateToastNotification(&d)?)
+            ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APPID))?.Show(&{
+                let t = ToastNotification::CreateToastNotification(&d)?;
+                if let Some(g) = go { t.Activated(&TypedEventHandler::new(move |_, _| { g(); Ok(()) }))?; }
+                // Без посилання на сповіщення Windows забуває, що робити після натискання.
+                static KEEP: Mutex<Vec<ToastNotification>> = Mutex::new(vec![]);
+                let mut k = KEEP.lock().unwrap();
+                if k.len() >= 20 { k.remove(0); }
+                k.push(t.clone());
+                t
+            })
         })();
     });
+}
+
+/// Правило компанії: `HKLM\\Software\\Policies\\khort`, SafeMode = 1. Змінити його може лише адміністратор.
+pub fn policy() -> bool { RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(r"Software\Policies\khort").and_then(|k| k.get_value::<u32, _>("SafeMode")).is_ok_and(|v| v != 0) }
+/// Windows Hello: відбиток, обличчя або PIN. None: не налаштовано.
+pub fn its_me(why: &str) -> Option<bool> {
+    use windows::Security::Credentials::UI::*;
+    use windows::Win32::System::WinRT::IUserConsentVerifierInterop;
+    mta();
+    let ok = UserConsentVerifier::CheckAvailabilityAsync().and_then(|a| a.join()).ok()?;
+    if ok != UserConsentVerifierAvailability::Available { return None; }
+    let r = (|| -> windows::core::Result<UserConsentVerificationResult> {
+        let f: IUserConsentVerifierInterop = windows::core::factory::<UserConsentVerifier, _>()?;
+        let a: windows_future::IAsyncOperation<UserConsentVerificationResult> = unsafe { f.RequestVerificationForWindowAsync(GetForegroundWindow(), &HSTRING::from(why))? };
+        a.join()
+    })();
+    Some(r.is_ok_and(|r| r == UserConsentVerificationResult::Verified))
 }
 
 // ---- реєстр і ярлики
 fn exe() -> String { std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default() }
 fn hkcu() -> RegKey { RegKey::predef(HKEY_CURRENT_USER) }
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const MENUS: [&str; 2] = [r"Software\Classes\*\shell\khort", r"Software\Classes\Directory\shell\khort"];
-const UNKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\khort";
+use crate::ID;
+const MENUS: [&str; 2] = if crate::TRIAL { [r"Software\Classes\*\shell\khort-proba", r"Software\Classes\Directory\shell\khort-proba"] } else { [r"Software\Classes\*\shell\khort", r"Software\Classes\Directory\shell\khort"] };
+const UNKEY: &str = if crate::TRIAL { r"Software\Microsoft\Windows\CurrentVersion\Uninstall\khort-proba" } else { r"Software\Microsoft\Windows\CurrentVersion\Uninstall\khort" };
+const HOME: &str = if crate::TRIAL { r"Software\khort-proba" } else { r"Software\khort" };
+const APPID: &str = if crate::TRIAL { "gato.khort.proba" } else { "gato.khort" };
+/// Назва в меню «Пуск», на робочому столі та у списку програм.
+const TITLE: &str = if crate::TRIAL { "khort проба" } else { "khort" };
+/// Пробна версія з архіву нічого в системі не змінює.
+fn loose() -> bool { crate::TRIAL && crate::portable(&crate::data_dir()) }
+/// Попросити встановлену звичайну версію закритись. Налаштувань її не чіпаємо.
+pub fn rest_regular() {
+    let Ok(d) = hkcu().open_subkey(r"Software\khort").and_then(|k| k.get_value::<String, _>("Dir")) else { return };
+    let e = Path::new(&d).join("khort.exe");
+    if e.is_file() && e != Path::new(&exe()) { if let Ok(mut c) = Command::new(e).arg("--quit").creation_flags(NO_WINDOW).spawn() { let _ = c.wait(); } }
+}
 fn set_reg(path: &str, name: &str, v: &str) { if let Ok((k, _)) = hkcu().create_subkey(path) { let _ = k.set_value(name, &v); } }
 pub fn autostart(on: bool) {
-    if on { set_reg(RUN, "khort", &format!("\"{}\" --tray", exe())); } else if let Ok(k) = hkcu().open_subkey_with_flags(RUN, KEY_SET_VALUE) { let _ = k.delete_value("khort"); }
+    if loose() { return; }
+    if on { set_reg(RUN, ID, &format!("\"{}\" --tray", exe())); } else if let Ok(k) = hkcu().open_subkey_with_flags(RUN, KEY_SET_VALUE) { let _ = k.delete_value(ID); }
 }
 fn special(var: &str, tail: &str) -> PathBuf { std::env::var_os(var).map(PathBuf::from).unwrap_or_default().join(tail) }
-fn sendto() -> PathBuf { special("APPDATA", r"Microsoft\Windows\SendTo\khort.lnk") }
-fn start_menu() -> PathBuf { special("APPDATA", r"Microsoft\Windows\Start Menu\Programs\khort.lnk") }
-fn desktop() -> Option<PathBuf> { unsafe { let p = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None).ok()?; let s = p.to_string().ok(); CoTaskMemFree(Some(p.0 as *const _)); s.map(|s| PathBuf::from(s).join("khort.lnk")) } }
+fn sendto() -> PathBuf { special("APPDATA", r"Microsoft\Windows\SendTo").join(format!("{TITLE}.lnk")) }
+fn start_menu() -> PathBuf { special("APPDATA", r"Microsoft\Windows\Start Menu\Programs").join(format!("{TITLE}.lnk")) }
+fn desktop() -> Option<PathBuf> { unsafe { let p = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None).ok()?; let s = p.to_string().ok(); CoTaskMemFree(Some(p.0 as *const _)); s.map(|s| PathBuf::from(s).join(format!("{TITLE}.lnk"))) } }
 pub fn downloads() -> Option<PathBuf> { unsafe { let p = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None).ok()?; let s = p.to_string().ok(); CoTaskMemFree(Some(p.0 as *const _)); s.map(PathBuf::from) } }
 fn shortcut(at: &Path, target: &str) {
     unsafe {
@@ -204,11 +278,12 @@ fn shortcut(at: &Path, target: &str) {
 }
 /// Меню Провідника зі списком пристроїв. to: назва та id.
 pub fn menu(on: bool, send: bool, to: &[(String, String)]) {
+    if loose() { return; }
     let e = exe();
     for m in MENUS {
         let _ = hkcu().delete_subkey_all(m);
         if !on { continue; }
-        set_reg(m, "MUIVerb", tr("Надіслати через khort"));
+        set_reg(m, "MUIVerb", &format!("{}{}", tr("Надіслати через khort"), if crate::TRIAL { " (0.10)" } else { "" }));
         set_reg(m, "Icon", &format!("{e},0"));
         // Без цього Windows ховає пункт, коли вибрано понад 15 файлів.
         set_reg(m, "MultiSelectModel", "Player");
@@ -230,7 +305,7 @@ pub fn menu(on: bool, send: bool, to: &[(String, String)]) {
     if send { shortcut(&sendto(), &e); } else { let _ = std::fs::remove_file(sendto()); }
 }
 /// Без цього запису Windows не покаже сповіщень програми.
-pub fn app_id() { set_reg(r"Software\Classes\AppUserModelId\gato.khort", "DisplayName", "khort"); }
+pub fn app_id() { set_reg(&format!(r"Software\Classes\AppUserModelId\{APPID}"), "DisplayName", TITLE); }
 /// Викликає інсталятор: ярлики, запис для видалення, теки.
 pub fn register(desk: bool, fresh: bool) {
     let e = exe();
@@ -238,34 +313,93 @@ pub fn register(desk: bool, fresh: bool) {
     shortcut(&start_menu(), &e);
     if let Some(d) = desktop().filter(|_| fresh) { if desk { shortcut(&d, &e); } else { let _ = std::fs::remove_file(d); } }
     let dir = Path::new(&e).parent().map(|p| p.display().to_string()).unwrap_or_default();
-    set_reg(r"Software\khort", "Dir", &dir);
-    for (k, v) in [("DisplayName", "khort"), ("DisplayVersion", env!("CARGO_PKG_VERSION")), ("Publisher", "gato"), ("DisplayIcon", &e), ("InstallLocation", &dir), ("UninstallString", &format!("\"{e}\" --uninstall"))] { set_reg(UNKEY, k, v); }
+    set_reg(HOME, "Dir", &dir);
+    for (k, v) in [("DisplayName", TITLE), ("DisplayVersion", env!("CARGO_PKG_VERSION")), ("Publisher", "gato"), ("DisplayIcon", &e), ("InstallLocation", &dir), ("UninstallString", &format!("\"{e}\" --uninstall"))] { set_reg(UNKEY, k, v); }
     if let Ok((k, _)) = hkcu().create_subkey(UNKEY) { let _ = k.set_value("NoModify", &1u32); let _ = k.set_value("NoRepair", &1u32); let _ = k.set_value("EstimatedSize", &((std::fs::metadata(&e).map_or(0, |m| m.len()) / 1024) as u32)); }
 }
 /// Прибирає програму. Отримані файли лишаються. purge: ще й налаштування з ключем пристрою.
-pub fn uninstall(purge: bool) {
+pub fn uninstall(purge: bool, quiet: bool) {
     autostart(false);
     menu(false, false, &[]);
     for p in [Some(start_menu()), desktop()].into_iter().flatten() { let _ = std::fs::remove_file(p); }
-    let installed = hkcu().open_subkey(r"Software\khort").and_then(|k| k.get_value::<String, _>("Dir")).ok();
-    for k in [UNKEY, r"Software\khort", r"Software\Classes\AppUserModelId\gato.khort"] { let _ = hkcu().delete_subkey_all(k); }
+    let installed = hkcu().open_subkey(HOME).and_then(|k| k.get_value::<String, _>("Dir")).ok();
+    // Дозвіл у брандмауері теж наш. Він спільний для всього ПК, тож Windows спитає про права, і лише коли є що прибирати.
+    if has_rule() && (!quiet || admin()) { drop_rule(); }
+    for k in [UNKEY, HOME, &format!(r"Software\Classes\AppUserModelId\{APPID}")] { let _ = hkcu().delete_subkey_all(k); }
     if purge { let _ = std::fs::remove_dir_all(crate::data_dir()); }
     // Себе запущеним не видалити: це за мить зробить командний рядок. Лише власний файл і порожня тека.
     if let Some(d) = installed.filter(|d| Path::new(&exe()).parent() == Some(Path::new(d))) {
         if !d.contains(['%', '"', '&', '^']) {
-            let _ = Command::new("cmd").raw_arg(format!("/c ping -n 3 127.0.0.1 >nul & del /q \"{d}\\khort.exe\" \"{d}\\LICENSES.txt\" & rmdir \"{d}\"")).current_dir(std::env::temp_dir()).creation_flags(NO_WINDOW).spawn();
+            let _ = Command::new("cmd").raw_arg(format!("/c ping -n 3 127.0.0.1 >nul & del /q \"{d}\\khort.exe\" \"{d}\\khort-prev.exe\" \"{d}\\prev.txt\" \"{d}\\LICENSES.txt\" & rmdir \"{d}\"")).current_dir(std::env::temp_dir()).creation_flags(NO_WINDOW).spawn();
         }
     }
 }
 pub fn message(text: &str, ask: bool) -> bool {
     unsafe { MessageBoxW(None, &wide(text), w!("khort"), if ask { MB_YESNO | MB_ICONQUESTION } else { MB_OK | MB_ICONINFORMATION }) == IDYES }
 }
+fn admin() -> bool { #[link(name = "shell32")] extern "system" { fn IsUserAnAdmin() -> i32; } unsafe { IsUserAnAdmin() != 0 } }
+fn system32(n: &str) -> String { format!(r"{}\System32\{n}", std::env::var("SystemRoot").unwrap_or(r"C:\Windows".into())) }
+/// Чи є в брандмауері хоч одне правило саме для цього файла.
+fn has_rule() -> bool {
+    let e = format!("|app={}|", exe().to_lowercase());
+    RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules").is_ok_and(|k| k.enum_values().flatten().any(|(_, v)| v.to_string().replace("\\\\", "\\").to_lowercase().contains(&e)))
+}
+fn drop_rule() { let a = format!("advfirewall firewall delete rule name=all program=\"{}\"", exe()); unsafe { ShellExecuteW(None, w!("runas"), &wide(&system32("netsh.exe")), &wide(&a), PCWSTR::null(), SW_HIDE); } }
+/// «Windows 11 Pro 25H2 (build 26200)»: лише для звіту.
+pub fn version() -> String {
+    let Ok(k) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion") else { return "Windows".into() };
+    let g = |n: &str| k.get_value::<String, _>(n).unwrap_or_default();
+    let b = g("CurrentBuildNumber");
+    // Windows 11 у реєстрі досі називає себе десятою.
+    let n = if b.parse::<u32>().is_ok_and(|b| b >= 22000) { g("ProductName").replace("Windows 10", "Windows 11") } else { g("ProductName") };
+    format!("{n} {} (build {b})", g("DisplayVersion"))
+}
+
+// ---- попередня версія
+/// Її номер, якщо інсталятор лишив стару програму поруч.
+pub fn previous() -> Option<String> {
+    let d = PathBuf::from(exe()).parent()?.to_path_buf();
+    if !d.join("khort-prev.exe").is_file() { return None; }
+    std::fs::read_to_string(d.join("prev.txt")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && s.len() < 20)
+}
+/// Повернутись до неї. Себе запущеним не замінити, тож роботу робить копія програми в тимчасовій теці.
+pub fn go_back() -> bool {
+    let t = std::env::temp_dir().join("khort-update");
+    let e = PathBuf::from(exe());
+    let Some(d) = e.parent() else { return false };
+    let c = t.join("khort-back.exe");
+    std::fs::create_dir_all(&t).and_then(|_| std::fs::copy(&e, &c)).is_ok() && Command::new(c).arg("--go-back").arg(std::process::id().to_string()).arg(d).spawn().is_ok()
+}
+pub fn go_back_now(a: &[String]) {
+    let (Some(pid), Some(d)) = (a.get(1).and_then(|p| p.parse::<u32>().ok()), a.get(2).map(PathBuf::from)) else { return };
+    use windows::Win32::{Foundation::CloseHandle, System::Threading::*};
+    unsafe { if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) { WaitForSingleObject(h, 20_000); let _ = CloseHandle(h); } }
+    let (now, prev, mid) = (d.join("khort.exe"), d.join("khort-prev.exe"), d.join("khort.mid"));
+    // Файл ще мить може бути зайнятий антивірусом.
+    let mv = |a: &Path, b: &Path| (0..25).any(|i| { if i > 0 { std::thread::sleep(Duration::from_millis(200)); } std::fs::rename(a, b).is_ok() });
+    let mut ok = false;
+    if prev.is_file() && mv(&now, &mid) { ok = mv(&prev, &now); if !ok { mv(&mid, &now); } }
+    let _ = if ok { std::fs::remove_file(&mid) } else { Ok(()) };
+    if ok { let _ = std::fs::remove_file(d.join("prev.txt")); let _ = Command::new(&now).arg("--register").status(); } else { message(crate::lang::tr("Не вдалося повернути попередню версію. Лишилась теперішня."), false); }
+    // Стара версія не знає, що позначка схованого вікна дісталась їй у спадок.
+    let _ = Command::new(&now).current_dir(&d).env_remove("KHORT_HIDDEN").spawn();
+}
 /// Правило брандмауера для всіх видів мереж (точка доступу для Windows «публічна»), але лише для сусідніх адрес. Потрібен дозвіл адміністратора.
 pub fn firewall() -> bool {
-    let a = format!("advfirewall firewall add rule name=\"khort\" dir=in action=allow program=\"{}\" enable=yes profile=any remoteip=localsubnet,100.64.0.0/10", exe());
+    let a = format!("advfirewall firewall add rule name=\"{ID}\" dir=in action=allow program=\"{}\" enable=yes profile=any remoteip=localsubnet,100.64.0.0/10", exe());
     // Спершу прибираємо всі старі правила для цього файлу: «Скасувати» у вікні Windows лишає заборону, а вона сильніша за дозвіл.
     let a = format!("/c netsh advfirewall firewall delete rule name=all program=\"{}\" & netsh {a}", exe());
     unsafe { ShellExecuteW(None, w!("runas"), &wide(&format!(r"{}\System32\cmd.exe", std::env::var("SystemRoot").unwrap_or(r"C:\Windows".into()))), &wide(&a), PCWSTR::null(), SW_HIDE).0 as isize > 32 }
+}
+/// Чи пустить брандмауер інші пристрої до цього файлу. Не змогли дізнатись: вважаємо, що так.
+pub fn wall_open() -> bool {
+    const P: &str = r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy";
+    let Ok(k) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(P) else { return true };
+    let off = |n: &str| k.open_subkey(n).and_then(|k| k.get_value::<u32, _>("EnableFirewall")).is_ok_and(|v| v == 0);
+    if off("StandardProfile") && off("PublicProfile") { return true; }
+    let Ok(rules) = k.open_subkey("FirewallRules") else { return true };
+    let all: Vec<String> = rules.enum_values().flatten().map(|(_, v)| v.to_string()).collect();
+    crate::wall_allows(&all, &exe())
 }
 pub fn reveal(p: &Path) { let _ = Command::new("explorer").raw_arg(format!("/select,\"{}\"", p.display())).spawn(); }
 
@@ -277,11 +411,16 @@ pub struct Os { eng: OnceLock<Weak<Engine>>, bt: Mutex<Bt>, joined: Mutex<Option
 #[derive(Default)]
 struct Air { near: HashMap<DeviceId, (String, Instant)>, spot: Option<(DeviceId, Ap)>, said: Option<(Vec<u8>, WiFiDirectAdvertisementPublisher)>, refused: HashSet<String> }
 #[derive(Default)]
-struct Bt { near: HashMap<[u8; 8], Near>, bridges: HashMap<u64, (SocketAddr, Arc<AtomicBool>)>, keep: Vec<Box<dyn Send>>, ad: Option<(Vec<u8>, BluetoothLEAdvertisementPublisher)> }
-struct Near { mac: u64, seen: Instant, who: Option<(DeviceId, String)>, asked: Option<Instant> }
+struct Bt { near: HashMap<[u8; 8], Near>, bridges: HashMap<u64, (SocketAddr, Arc<AtomicBool>)>, /// Телефони, що подзвонили самі.
+    came: HashMap<[u8; 8], (SocketAddr, Arc<AtomicBool>)>, /// Який телефон кличемо зараз.
+    calling: Option<([u8; 8], Instant)>, keep: Vec<Box<dyn Send>>, ad: Option<(Vec<u8>, BluetoothLEAdvertisementPublisher)> }
+struct Near { /// Що пристрій про себе сказав: повторюємо, коли кличемо телефон.
+    echo: [u8; 8], mac: u64, seen: Instant, who: Option<(DeviceId, String)>, asked: Option<Instant> }
 /// UUID служби khort у Bluetooth.
 const SERVICE: windows::core::GUID = windows::core::GUID::from_u128(0x6b686f72_7400_4b10_8a10_000000000001);
-fn block(p: &DeviceId) -> [u8; 8] { p.0[..8].try_into().unwrap() }
+/// Друга служба: телефон дзвонить сюди, і з'єднання можуть відкривати обидва боки.
+const BOTH: windows::core::GUID = windows::core::GUID::from_u128(0x6b686f72_7400_4b10_8a10_000000000002);
+use khort_core::air::block;
 
 impl Os {
     pub fn new() -> Arc<Self> { Arc::new(Self { eng: OnceLock::new(), bt: Default::default(), joined: Mutex::new(None), on: AtomicBool::new(false), mac: AtomicU64::new(0), air: Default::default(), before: Mutex::new(None) }) }
@@ -312,6 +451,30 @@ impl Os {
         }))?;
         l.BindServiceNameWithProtectionLevelAsync(&p.ServiceId()?.AsString()?, SocketProtectionLevel::PlainSocket)?.join()?;
         p.StartAdvertisingWithRadioDiscoverability(&l, true)?;
+        let p2 = RfcommServiceProvider::CreateAsync(&RfcommServiceId::FromUuid(BOTH)?)?.join()?;
+        let l2 = StreamSocketListener::new()?;
+        let me = Arc::downgrade(self);
+        l2.ConnectionReceived(&TypedEventHandler::new(move |_, a: windows::core::Ref<StreamSocketListenerConnectionReceivedEventArgs>| {
+            let Ok(s) = a.ok().and_then(|a| a.Socket()) else { return Ok(()) };
+            let me = me.clone();
+            std::thread::spawn(move || {
+                mta();
+                let Ok((r, w)) = halves(&s) else { return };
+                let Ok(l) = mux::link(r, w, 0x8000, Some(([127, 0, 0, 1], khort_core::PORT).into()), move || { let _ = s.Close(); }) else { return };
+                let Some(me) = me.upgrade() else { return };
+                // Хто саме подзвонив, доводить TLS.
+                if let Some(id) = me.eng.get().and_then(|e| e.upgrade()).and_then(|e| e.who(l.0)) {
+                    let mut g = me.bt.lock().unwrap();
+                    g.came.retain(|_, l| !l.1.load(SeqCst));
+                    g.came.insert(block(&id), l);
+                    // Тепер відомо, хто це: назву спитаємо відразу, не чекаючи хвилини.
+                    if let Some(n) = g.near.get_mut(&block(&id)) { n.asked = None; }
+                }
+            });
+            Ok(())
+        }))?;
+        l2.BindServiceNameWithProtectionLevelAsync(&p2.ServiceId()?.AsString()?, SocketProtectionLevel::PlainSocket)?.join()?;
+        p2.StartAdvertisingWithRadioDiscoverability(&l2, true)?;
         let wt = BluetoothLEAdvertisementWatcher::new()?;
         let (me, mine) = (Arc::downgrade(self), block(&e.me.id));
         wt.Received(&TypedEventHandler::new(move |_, a: windows::core::Ref<BluetoothLEAdvertisementReceivedEventArgs>| {
@@ -322,6 +485,7 @@ impl Os {
                 let mut v = [0; 16];
                 DataReader::FromBuffer(&b)?.ReadBytes(&mut v)?;
                 let id: [u8; 8] = v[8..].try_into().unwrap();
+                let echo = id;
                 let mut mac = [0; 8];
                 mac[2..].copy_from_slice(&v[2..8]);
                 let mut id = id;
@@ -329,7 +493,7 @@ impl Os {
                 if &v[..2] == b"KT" {
                     // Видно лише довіреним: адресу Bluetooth вони вже знають.
                     let Some(e) = me.eng.get().and_then(|e| e.upgrade()) else { continue };
-                    let Some((i, k)) = near::whose(&id, &e.trusted_ids()).and_then(|i| Some((i, e.known(i)?))).filter(|k| k.1.bt != 0) else { continue };
+                    let Some((i, k)) = e.whose(&id).and_then(|i| Some((i, e.known(i)?))) else { continue };
                     mac = k.bt.to_be_bytes();
                     id = block(&i);
                     who = Some((i, k.name));
@@ -337,16 +501,17 @@ impl Os {
                 if id == mine { continue; }
                 let mut g = me.bt.lock().unwrap();
                 if g.near.len() >= 64 && !g.near.contains_key(&id) { continue; }
-                let n = g.near.entry(id).or_insert(Near { mac: 0, seen: Instant::now(), who: who.clone(), asked: None });
+                let n = g.near.entry(id).or_insert(Near { echo, mac: 0, seen: Instant::now(), who: who.clone(), asked: None });
+                n.echo = echo;
                 n.mac = u64::from_be_bytes(mac);
                 n.seen = Instant::now();
             }
             Ok(())
         }))?;
         wt.Start()?;
-        struct Keep(RfcommServiceProvider, StreamSocketListener, BluetoothLEAdvertisementWatcher);
-        impl Drop for Keep { fn drop(&mut self) { let _ = self.0.StopAdvertising(); let _ = self.1.Close(); let _ = self.2.Stop(); } }
-        self.bt.lock().unwrap().keep.push(Box::new(Keep(p, l, wt)));
+        struct Keep(RfcommServiceProvider, StreamSocketListener, BluetoothLEAdvertisementWatcher, RfcommServiceProvider, StreamSocketListener);
+        impl Drop for Keep { fn drop(&mut self) { let _ = self.0.StopAdvertising(); let _ = self.1.Close(); let _ = self.2.Stop(); let _ = self.3.StopAdvertising(); let _ = self.4.Close(); } }
+        self.bt.lock().unwrap().keep.push(Box::new(Keep(p, l, wt, p2, l2)));
         Ok(())
     }
     /// Оголошення: «KH», адреса Bluetooth, початок id. Справжність перевірить TLS.
@@ -356,10 +521,12 @@ impl Os {
         let mode = if e.settings().near { e.see().near } else { 2 };
         let want = match mode {
             0 => [&b"KH"[..], &self.mac.load(SeqCst).to_be_bytes()[2..], &block(&e.me.id)].concat(),
-            1 => [&b"KT"[..], &[0; 6], &near::tag(&e.me.id, near::hour())[..8]].concat(),
+            1 => [&b"KT"[..], &[0; 6], &e.air_tag()[..8]].concat(),
             _ => vec![],
         };
         let mut g = self.bt.lock().unwrap();
+        // Телефон ховає свою адресу Bluetooth, тож просимо його подзвонити самому.
+        let want = match g.calling { Some((echo, t)) if t.elapsed() < Duration::from_secs(25) => [&b"KC"[..], &self.mac.load(SeqCst).to_be_bytes()[2..], &echo].concat(), _ => { g.calling = None; want } };
         if g.ad.as_ref().map_or(&[][..], |a| &a.0) == want { return; }
         if let Some((_, p)) = g.ad.take() { let _ = p.Stop(); }
         if want.is_empty() { return; }
@@ -389,7 +556,7 @@ impl Os {
                 // Зайшли на поклик: коли все зроблено, повертаємось до звичної мережі.
                 if let Some(t) = used { if busy { used = Some(Instant::now()); } else if t.elapsed() > Duration::from_secs(40) { used = None; me.go_back(); } }
                 if !s.ready || !s.near || !s.near_wifi || s.path != 0 { me.say(None); me.air.lock().unwrap().near.clear(); continue; }
-                me.say(match e.see().near { 0 => Some(near::Who::Open(e.me.id, s.name.clone())), 1 => Some(near::Who::Tag(near::tag(&e.me.id, near::hour()))), _ => None });
+                me.say(match e.see().near { 0 => Some(near::Who::Open(e.me.id, s.name.clone())), 1 => Some(near::Who::Tag(e.air_tag())), _ => None });
                 me.air.lock().unwrap().near.retain(|_, n| n.1.elapsed() < Duration::from_secs(200));
                 // Пошук і сканування забирають ефір, тож не під час передач.
                 if busy || used.is_some() || me.air.lock().unwrap().spot.is_some() { continue; }
@@ -442,13 +609,13 @@ impl Os {
         let sel = WiFiDirectDevice::GetDeviceSelector2(WiFiDirectDeviceSelectorType::AssociationEndpoint)?;
         let more: windows_collections::IIterable<HSTRING> = vec![HSTRING::from("System.Devices.WiFiDirect.InformationElements")].into();
         let w = DeviceInformation::CreateWatcherAqsFilterAndAdditionalProperties(&sel, &more)?;
-        let (me, mine, ids) = (Arc::downgrade(self), e.me.id, e.trusted_ids());
+        let (me, mine) = (Arc::downgrade(self), e.me.id);
         w.Added(&TypedEventHandler::new(move |_, d: windows::core::Ref<DeviceInformation>| {
             let (Some(me), Ok(d)) = (me.upgrade(), d.ok()) else { return Ok(()) };
             let bytes = |b: windows::Storage::Streams::IBuffer| -> windows::core::Result<Vec<u8>> { let mut v = vec![0; b.Length()? as usize]; DataReader::FromBuffer(&b)?.ReadBytes(&mut v)?; Ok(v) };
             for i in WiFiDirectInformationElement::CreateFromDeviceInformation(d)? {
                 if i.OuiType()? != 1 || bytes(i.Oui()?)? != near::OUI { continue; }
-                let who = match near::decode(&bytes(i.Value()?)?) { Some(near::Who::Open(id, n)) => Some((id, n)), Some(near::Who::Tag(t)) => near::whose(&t, &ids).map(|i| (i, String::new())), None => None };
+                let who = match near::decode(&bytes(i.Value()?)?) { Some(near::Who::Open(id, n)) => Some((id, n)), Some(near::Who::Tag(t)) => me.eng.get().and_then(|e| e.upgrade()).and_then(|e| e.whose(&t)).map(|i| (i, String::new())), None => None };
                 let Some((id, n)) = who.filter(|w| w.0 != mine) else { continue };
                 let mut g = me.air.lock().unwrap();
                 if g.near.len() < 64 || g.near.contains_key(&id) { g.near.insert(id, (n, Instant::now())); }
@@ -470,13 +637,29 @@ impl Os {
             let mut g = self.bt.lock().unwrap();
             g.near.retain(|_, n| n.seen.elapsed() < Duration::from_secs(30));
             for (k, n) in g.near.iter_mut().filter(|(_, n)| n.who.is_none()) { n.who = known.iter().find(|d| !d.localsend && block(&d.id) == *k).map(|d| (d.id, d.name.clone())); }
+            for n in g.near.values() { if let Some((id, _)) = &n.who { khort_core::air::learn(&e, *id, n.mac); } }
             let x = g.near.iter_mut().find(|(_, n)| n.who.is_none() && n.asked.is_none_or(|t| t.elapsed() > Duration::from_secs(60)));
-            x.map(|(k, n)| { n.asked = Some(Instant::now()); (*k, n.mac) })
+            x.map(|(k, n)| { n.asked = Some(Instant::now()); (*k, n.mac, n.echo) })
         };
-        let Some((k, mac)) = ask else { return };
-        let Some(id) = self.bridge(mac).and_then(|a| e.who(a)).filter(|i| block(i) == k) else { return };
-        let name = BluetoothDevice::FromBluetoothAddressAsync(mac).and_then(|d| d.join()).and_then(|d| d.Name()).map(|n| n.to_string()).unwrap_or_default();
+        let Some((k, mac, echo)) = ask else { return };
+        let Some(at) = (if mac == 0 { self.invite(k, echo) } else { self.bridge(mac) }) else { return };
+        let Some(id) = e.who(at).filter(|i| block(i) == k) else { return };
+        let name = e.name_at(at, id).unwrap_or_default();
+        let name = if !name.is_empty() || mac == 0 { name } else { BluetoothDevice::FromBluetoothAddressAsync(mac).and_then(|d| d.join()).and_then(|d| d.Name()).map(|n| n.to_string()).unwrap_or_default() };
         if let Some(n) = self.bt.lock().unwrap().near.get_mut(&k) { n.who = Some((id, if name.is_empty() { "Bluetooth".into() } else { name.chars().filter(|c| !c.is_control()).take(60).collect() })); }
+    }
+    /// Покликати телефон і дочекатись, поки він подзвонить.
+    fn invite(&self, k: [u8; 8], echo: [u8; 8]) -> Option<SocketAddr> {
+        let live = |g: &Bt| g.came.get(&k).filter(|l| !l.1.load(SeqCst)).map(|l| l.0);
+        { let mut g = self.bt.lock().unwrap(); if let Some(a) = live(&g) { return Some(a); } g.calling = Some((echo, Instant::now())); }
+        mta();
+        self.bt_say();
+        let end = Instant::now() + Duration::from_secs(22);
+        let mut got = None;
+        while got.is_none() && Instant::now() < end { std::thread::sleep(Duration::from_millis(200)); got = live(&self.bt.lock().unwrap()); }
+        self.bt.lock().unwrap().calling = None;
+        self.bt_say();
+        got
     }
     fn bridge(&self, mac: u64) -> Option<SocketAddr> {
         mta();
@@ -591,14 +774,10 @@ pub fn kinds() -> Vec<(IpAddr, Kind)> {
     }
     out
 }
-fn hotspot_ips() -> Vec<IpAddr> { if_addrs().into_iter().filter(|i| matches!(i, IpAddr::V4(a) if a.octets()[..3] == [192, 168, 137])).collect() }
+fn hotspot_ips() -> Vec<IpAddr> { if_addrs().into_iter().filter(|i| matches!(i, IpAddr::V4(a) if khort_core::discovery::is_spot(*a))).collect() }
 fn if_addrs() -> Vec<IpAddr> { khort_core::addresses().into_iter().map(|a| a.1).collect() }
 fn netsh(args: &[&str]) -> bool { Command::new("netsh").args(args).creation_flags(NO_WINDOW).stdout(std::process::Stdio::null()).status().is_ok_and(|s| s.success()) }
-/// Назва й пароль приходять від іншого ПК, тож пускаємо лише такі, які створює сам khort.
-fn ours(ssid: &str, pass: &str) -> bool {
-    let ok = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric());
-    ssid.strip_prefix("khort-").is_some_and(|s| matches!(s.len(), 6 | 26) && ok(s)) && (12..=63).contains(&pass.len()) && ok(pass)
-}
+use khort_core::air::ours;
 /// Точка доступу зі своєю випадковою назвою.
 pub fn access_point() -> Option<Ap> {
     let r = khort_core::wire::random();
@@ -657,10 +836,12 @@ impl Os {
 pub struct Bridge(pub Arc<Os>);
 impl Platform for Bridge {
     fn bluetooth(&self, id: DeviceId) -> Option<SocketAddr> {
-        let mac = self.0.bt.lock().unwrap().near.get(&block(&id)).map(|n| n.mac)?;
+        let (mac, echo) = self.0.bt.lock().unwrap().near.get(&block(&id)).map(|n| (n.mac, n.echo))?;
+        if mac == 0 { return self.0.invite(block(&id), echo); }
         debug_assert_eq!(BT_BRIDGE.octets()[3], 2);
         self.0.bridge(mac)
     }
+    fn bluetooth_at(&self, mac: u64) -> Option<SocketAddr> { self.0.bridge(mac) }
     fn near(&self) -> Vec<(DeviceId, String, Channel)> {
         let mut v: Vec<_> = self.0.bt.lock().unwrap().near.values().filter_map(|n| n.who.clone()).map(|(i, n)| (i, n, Channel::Bluetooth)).collect();
         v.extend(self.0.air.lock().unwrap().near.iter().map(|(i, n)| (*i, n.0.clone(), Channel::Direct)));

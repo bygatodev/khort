@@ -1,5 +1,5 @@
 //! Надсилання: одне керівне з'єднання й кілька паралельних потоків даних.
-use crate::{identity::*, wire::*, CHUNK};
+use crate::{guard::FEATS, identity::*, wire::*, CHUNK};
 use rustls::{ClientConnection, StreamOwned};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -18,6 +18,8 @@ pub struct Ap { pub ssid: String, pub pass: String, pub keep: Box<dyn Send> }
 #[derive(Default)]
 pub struct Progress { pub total: AtomicU64, pub done: AtomicU64, pub cancel: AtomicBool, pub waiting: AtomicBool, pub via: Mutex<Option<SocketAddr>>,
     pub pause: AtomicBool,
+    /// Паузу зробив отримувач: продовжити може лише він.
+    pub held: AtomicBool,
     /// Програма закривається: отримувачу не кажемо «скасовано», щоб потім продовжити.
     pub quit: AtomicBool,
     /// Скільки отримувач мав ще до цього з'єднання. Це не швидкість.
@@ -67,7 +69,7 @@ impl std::fmt::Display for SendError {
             Self::Rejected(w) => write!(f, "отримувач не прийняв: {w}"),
             Self::Cancelled => write!(f, "скасовано"),
             Self::WrongDevice => write!(f, "за цією адресою інший пристрій, нічого не надіслано"),
-            Self::Version => write!(f, "різні версії khort, оновіть програму на обох ПК"),
+            Self::Version => write!(f, "різні версії khort, оновіть програму на обох пристроях"),
             Self::Remote(e) => write!(f, "помилка в отримувача: {e}"),
             Self::Io(e) => write!(f, "{e}"),
         }
@@ -105,28 +107,49 @@ pub fn send(me: &Identity, route: &(dyn Fn() -> Vec<SocketAddr> + Sync), what: &
     }
 }
 
-fn dial(me: &Identity, to: SocketAddr, expect: Option<DeviceId>) -> Result<(Tls, DeviceId), SendError> { dial_with(me.client.clone(), to, expect) }
-fn dial_with(client: Arc<rustls::ClientConfig>, to: SocketAddr, expect: Option<DeviceId>) -> Result<(Tls, DeviceId), SendError> {
+fn dial(me: &Identity, to: SocketAddr, expect: Option<DeviceId>) -> Result<(Tls, DeviceId), SendError> { dial_with(me.client.clone(), to, expect, key_of(me, expect)) }
+fn key_of(me: &Identity, id: Option<DeviceId>) -> Option<[u8; 32]> { me.knocks.lock().unwrap().get(&id?).copied() }
+/// Чи відповість за цією адресою саме цей довірений, коли постукати його ключем. Без запасної спроби: стук чужим ключем нічого не розкаже.
+pub(crate) fn knock_only(me: &Identity, to: SocketAddr, id: DeviceId) -> Option<DeviceId> {
+    let k = key_of(me, Some(id))?;
+    let mut s = TcpStream::connect_timeout(&to, Duration::from_secs(4)).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(8))).ok()?;
+    s.write_all(&crate::guard::knock(&k, &id)).ok()?;
+    let mut c = ClientConnection::new(me.client.clone(), "khort".try_into().unwrap()).ok()?;
+    while c.is_handshaking() { c.complete_io(&mut s).ok()?; }
+    (DeviceId::of(c.peer_certificates()?.first()?) == id).then_some(id)
+}
+fn dial_with(client: Arc<rustls::ClientConfig>, to: SocketAddr, expect: Option<DeviceId>, key: Option<[u8; 32]>) -> Result<(Tls, DeviceId), SendError> {
     let mut s = TcpStream::connect_timeout(&to, Duration::from_secs(4))?;
     tune(&s)?;
     s.set_read_timeout(Some(Duration::from_secs(15)))?;
-    let mut c = ClientConnection::new(client, "khort".try_into().unwrap()).map_err(io::Error::other)?;
-    while c.is_handshaking() { c.complete_io(&mut s)?; }
+    if let (Some(k), Some(e)) = (key, expect) { s.write_all(&crate::guard::knock(&k, &e))?; }
+    let mut c = ClientConnection::new(client.clone(), "khort".try_into().unwrap()).map_err(io::Error::other)?;
+    while c.is_handshaking() {
+        if let Err(e) = c.complete_io(&mut s) {
+            // Там могли повернути стару версію, яка стукоту не розуміє.
+            if key.is_some() { return dial_with(client, to, expect, None); }
+            return Err(e.into());
+        }
+    }
     let id = DeviceId::of(c.peer_certificates().and_then(|c| c.first()).ok_or(io::ErrorKind::InvalidData)?);
     if expect.is_some_and(|e| e != id) { return Err(SendError::WrongDevice); }
     Ok((StreamOwned::new(c, s), id))
 }
+/// Спільний ключ, який знають лише два кінці цього TLS-з'єднання.
+fn fresh(c: &Tls) -> io::Result<[u8; 32]> { c.conn.export_keying_material([0; 32], b"khort 2 pair key", None).map_err(io::Error::other) }
 
 /// Понад стільки байтів через Bluetooth не шлемо, якщо можна створити точку доступу.
 const SLOW_MAX: u64 = 3_000_000;
 
 /// Пробує всі адреси разом. Перемагає найкраща з тих, що відповіли майже водночас.
-pub(crate) fn reach(me: &Identity, addrs: &[SocketAddr], expect: Option<DeviceId>) -> Result<(Tls, DeviceId, SocketAddr), SendError> {
+pub(crate) fn reach(me: &Identity, addrs: &[SocketAddr], expect: Option<DeviceId>) -> Result<(Tls, DeviceId, SocketAddr), SendError> { reach_key(me, addrs, expect, key_of(me, expect)) }
+fn reach_key(me: &Identity, addrs: &[SocketAddr], expect: Option<DeviceId>, key: Option<[u8; 32]>) -> Result<(Tls, DeviceId, SocketAddr), SendError> {
     if addrs.is_empty() { return Err(io::Error::new(io::ErrorKind::HostUnreachable, "пристрій не в мережі").into()); }
     let (tx, rx) = std::sync::mpsc::channel();
     for (i, a) in addrs.iter().copied().enumerate() {
         let (tx, me) = (tx.clone(), me.client.clone());
-        std::thread::spawn(move || { let _ = tx.send((i, dial_with(me, a, expect))); });
+        std::thread::spawn(move || { let _ = tx.send((i, dial_with(me, a, expect, key))); });
     }
     drop(tx);
     let (mut best, mut err, mut end) = (None::<(usize, Tls, DeviceId)>, None, Instant::now() + Duration::from_secs(20));
@@ -177,12 +200,17 @@ fn attempt(me: &Identity, route: &(dyn Fn() -> Vec<SocketAddr> + Sync), files: &
         *told = true;
         (o.on_code)(&b.name, peer, &pair_code(&me.id, &peer, &mine, &b.nonce));
     }
-    put(&mut c, &Offer { reveal: mine, files: files.to_vec(), text: text.clone(), clip })?;
+    put(&mut c, &Offer { reveal: mine, files: files.to_vec(), text: text.clone(), clip, hold: true })?;
     // Людина може думати довго; обрив помітить keepalive, скасування — коротке очікування.
     c.sock.set_read_timeout(Some(Duration::from_millis(300)))?;
-    let (token, done) = match get(&mut Patient(&mut c, p))? {
-        Answer::No(w) => return Err(SendError::Rejected(w)),
-        Answer::Yes { token, done } => (token, done),
+    let (token, done) = loop {
+        match get(&mut Patient(&mut c, p)) {
+            Ok(Answer::Hold) => { p.held.store(true, Relaxed); p.waiting.store(false, Relaxed); }
+            // Скасували або зупинили, поки отримувач тримає паузу: кажемо йому, інакше він чекав би далі.
+            Err(e) => { let was = p.held.swap(false, Relaxed); if was { bye(&mut c, p); } return Err(e.into()); }
+            Ok(Answer::No(w)) => { p.held.store(false, Relaxed); return Err(SendError::Rejected(w)); }
+            Ok(Answer::Yes { token, done }) => { p.held.store(false, Relaxed); break (token, done); }
+        }
     };
     let mut skip = HashSet::new();
     for (f, a, z) in done {
@@ -217,15 +245,27 @@ fn attempt(me: &Identity, route: &(dyn Fn() -> Vec<SocketAddr> + Sync), files: &
     let streams = if crate::discovery::is_bluetooth(&to) { 1 } else { o.streams };
     let n = streams.clamp(1, 16).min(q.len());
     let q = Mutex::new(q);
-    let stop = AtomicBool::new(false);
+    let (stop, over, socks) = (AtomicBool::new(false), AtomicBool::new(false), Mutex::new(vec![]));
     std::thread::scope(|s| {
+        // Мережу змінили посеред передачі: наша адреса зникла, і старі з'єднання вже мертві. Не чекаємо, поки це помітить система.
+        s.spawn(|| {
+            let mut miss = 0;
+            while !over.load(Relaxed) {
+                std::thread::sleep(Duration::from_millis(500));
+                let mut g: std::sync::MutexGuard<Vec<TcpStream>> = socks.lock().unwrap();
+                let Some(ours) = g.first().and_then(|s| s.local_addr().ok()).map(|a| a.ip()).filter(|i| !i.is_loopback()) else { continue };
+                miss = if if_addrs::get_if_addrs().is_ok_and(|v| !v.iter().any(|i| i.ip() == ours)) { miss + 1 } else { 0 };
+                if miss >= 3 { for s in g.drain(..) { let _ = s.shutdown(std::net::Shutdown::Both); } }
+            }
+        });
         let t: Vec<_> = (0..n).map(|_| s.spawn(|| {
-            let r = stream(me, to, peer, token, files, real, &q, p, &stop, o.limit);
+            let r = stream(me, to, peer, token, files, real, &q, p, &stop, o.limit, &socks);
             if r.is_err() { stop.store(true, Relaxed); }
             r
         })).collect();
         let mut first = Ok(());
         for t in t { let r = t.join().unwrap(); if first.is_ok() { first = r; } }
+        over.store(true, Relaxed);
         first
     }).inspect_err(|_| bye(&mut c, p))?;
     if p.cancel.load(Relaxed) { bye(&mut c, p); return Err(SendError::Cancelled); }
@@ -245,26 +285,77 @@ fn bye(c: &mut Tls, p: &Progress) {
 }
 
 /// Знайомство: обидва екрани показують код, обидві людини кажуть «збігається».
-pub fn pair(me: &Identity, addrs: &[SocketAddr], id: DeviceId, name: &str, ask: &dyn Fn(&str, &str) -> bool) -> Result<bool, SendError> {
+/// Some: обидва підтвердили; усередині спільний ключ пари та що вміє інший.
+pub fn pair(me: &Identity, addrs: &[SocketAddr], id: DeviceId, name: &str, ask: &dyn Fn(&str, &str) -> bool) -> Result<Option<([u8; 32], u32)>, SendError> {
     let (mut c, _, _) = reach(me, addrs, Some(id))?;
     let mine = random();
-    put(&mut c, &First::Pair { version: VERSION, name: name.into(), commit: *blake3::hash(&mine).as_bytes() })?;
+    put(&mut c, &First::Pair { version: VERSION, name: name.into(), commit: *blake3::hash(&mine).as_bytes(), feats: FEATS })?;
     let b: HelloBack = get_small(&mut c).map_err(|_| SendError::Version)?;
     if b.version != VERSION { return Err(SendError::Version); }
     put(&mut c, &mine)?;
     let ok = ask(&b.name, &pair_code(&me.id, &id, &mine, &b.nonce));
     put(&mut c, &ok)?;
-    if !ok { return Ok(false); }
+    if !ok { return Ok(None); }
     c.sock.set_read_timeout(Some(Duration::from_secs(180)))?;
-    Ok(get_small::<bool>(&mut c)?)
+    let k = fresh(&c)?;
+    Ok(get_small::<bool>(&mut c)?.then_some((k, b.feats)))
 }
-/// Обмін адресами з довіреним.
-pub fn card(me: &Identity, addrs: &[SocketAddr], id: DeviceId, mine: &Card) -> Result<Card, SendError> {
+/// Показати разове слово з QR-коду чи NFC. Some(назва, ключ пари): нас прийняли без звіряння цифр.
+/// quiet: той пристрій розуміє стукіт, а в захищеному режимі без нього й не відповість.
+#[allow(clippy::type_complexity)]
+pub fn touch(me: &Identity, addrs: &[SocketAddr], id: DeviceId, name: &str, word: &str, quiet: bool) -> Result<(Option<(String, [u8; 32])>, SocketAddr), SendError> {
+    let (mut c, _, a) = reach_key(me, addrs, Some(id), quiet.then(|| crate::guard::word(word)))?;
+    put(&mut c, &First::Touch { version: VERSION, name: name.into(), word: word.into(), feats: FEATS })?;
+    let k = fresh(&c)?;
+    // Стара версія цього не знає й просто кладе слухавку: тоді звіримо код.
+    Ok((get_small::<Option<String>>(&mut c).unwrap_or(None).map(|n| (n, k)), a))
+}
+/// Назва пристрою, якщо він її не ховає.
+pub fn name(me: &Identity, a: SocketAddr, id: DeviceId) -> Option<String> { let mut c = reach(me, &[a], Some(id)).ok()?.0; put(&mut c, &First::Name).ok()?; get_small::<Option<String>>(&mut c).ok()? }
+/// Обмін адресами з довіреним. Повертає ще й свіжий ключ, на який можна перейти.
+pub fn card(me: &Identity, addrs: &[SocketAddr], id: DeviceId, mine: &Card) -> Result<(Card, [u8; 32]), SendError> {
     let (mut c, _, _) = reach(me, addrs, Some(id))?;
     put(&mut c, &First::Card(mine.clone()))?;
+    let k = fresh(&c)?;
+    Ok((get_small(&mut c)?, k))
+}
+/// Повідомлення в чат. false: там чат вимкнено або нам не довіряють.
+/// Голе шифроване з'єднання: лише для випробувань зіпсованими запитами.
+#[doc(hidden)]
+pub fn raw(me: &Identity, to: SocketAddr) -> Result<impl Write, SendError> { dial_with(me.client.clone(), to, None, None).map(|r| r.0) }
+/// Просить довіреного подзвонити нам. None: стара версія або не відповів.
+pub fn back(me: &Identity, addrs: &[SocketAddr], id: DeviceId, port: u16) -> Result<(Option<bool>, SocketAddr, Duration), SendError> {
+    let t = Instant::now();
+    let (mut c, _, a) = reach(me, addrs, Some(id))?;
+    let took = t.elapsed();
+    let r = put(&mut c, &First::Back { port }).ok().and_then(|_| get_small(&mut c).ok());
+    Ok((r, a, took))
+}
+pub fn say(me: &Identity, addrs: &[SocketAddr], id: DeviceId, msg: [u8; 16], text: &str) -> Result<bool, SendError> {
+    let (mut c, _, _) = reach(me, addrs, Some(id))?;
+    put(&mut c, &First::Say { id: msg })?;
+    put(&mut c, &text)?;
     Ok(get_small(&mut c)?)
 }
 
+/// Відповідь на повідомлення, виправлення або видалення.
+pub fn word(me: &Identity, addrs: &[SocketAddr], id: DeviceId, msg: [u8; 16], act: Act, text: &str) -> Result<bool, SendError> {
+    let (mut c, _, _) = reach(me, addrs, Some(id))?;
+    put(&mut c, &First::Word { id: msg, act })?;
+    put(&mut c, &text)?;
+    Ok(get_small(&mut c)?)
+}
+
+/// Канал до програми на довіреному ПК. Помилка це слова для людини.
+pub fn app(me: &Identity, addrs: &[SocketAddr], id: DeviceId, app: &str) -> Result<crate::recv::AppCall, String> {
+    let a: Vec<_> = addrs.iter().copied().filter(|a| !crate::discovery::is_bluetooth(a)).collect();
+    let (mut c, _, _) = reach(me, &a, Some(id)).map_err(|e| e.to_string())?;
+    put(&mut c, &First::App { app: app.into() }).map_err(|e| e.to_string())?;
+    match get_small::<u8>(&mut c) { Ok(0) => {} Ok(1) => return Err("на тому ПК цього ще не дозволили в Хорті".into()), Ok(_) => return Err("на тому ПК програма зараз не працює".into()), Err(_) => return Err("на тому ПК Хорт старіший, оновіть його".into()) }
+    // Хеш великого файла рахується хвилинами. Обрив мережі помітить сама система.
+    c.sock.set_read_timeout(Some(Duration::from_secs(900))).map_err(|e| e.to_string())?;
+    Ok(Box::new(move |q| { crate::wire::put_raw(&mut c, q)?; crate::wire::get_raw(&mut c) }))
+}
 /// Читання, яке чекає скільки треба, але реагує на «Скасувати».
 struct Patient<'a>(&'a mut Tls, &'a Progress);
 impl Read for Patient<'_> {
@@ -281,11 +372,20 @@ impl Read for Patient<'_> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn stream(me: &Identity, to: SocketAddr, peer: DeviceId, token: [u8; 32], files: &[Entry], real: &[PathBuf], q: &Mutex<VecDeque<(u32, u32, u32)>>, p: &Progress, stop: &AtomicBool, limit: &Limiter) -> Result<(), SendError> {
+fn stream(me: &Identity, to: SocketAddr, peer: DeviceId, token: [u8; 32], files: &[Entry], real: &[PathBuf], q: &Mutex<VecDeque<(u32, u32, u32)>>, p: &Progress, stop: &AtomicBool, limit: &Limiter, socks: &Mutex<Vec<TcpStream>>) -> Result<(), SendError> {
     let (c, _) = dial(me, to, Some(peer))?;
     c.sock.set_read_timeout(Some(Duration::from_secs(120)))?;
     // Дрібні файли склеюються в один запис, великі шматки йдуть повз буфер.
+    socks.lock().unwrap().push(c.sock.try_clone()?);
+    let raw = c.sock.try_clone()?;
     let mut c = io::BufWriter::with_capacity(256 * 1024, c);
+    let r = pour(&mut c, token, files, real, q, p, stop, limit);
+    // Після помилки буфер ще спробував би дописатись у мертве з'єднання.
+    if r.is_err() { let _ = raw.shutdown(std::net::Shutdown::Both); }
+    r
+}
+#[allow(clippy::too_many_arguments)]
+fn pour(mut c: &mut io::BufWriter<Tls>, token: [u8; 32], files: &[Entry], real: &[PathBuf], q: &Mutex<VecDeque<(u32, u32, u32)>>, p: &Progress, stop: &AtomicBool, limit: &Limiter) -> Result<(), SendError> {
     put(&mut c, &First::Stream { token })?;
     let mut buf = vec![0; CHUNK as usize];
     let mut open: Option<(u32, std::fs::File)> = None;

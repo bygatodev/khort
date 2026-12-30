@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 
 static EXE: &[u8] = include_bytes!(env!("KHORT_EXE_FILE"));
 static LICENSES: &[u8] = include_bytes!("../../../LICENSES.txt");
+/// Пробна версія ставиться поруч зі звичайною й нічого в ній не змінює.
+const TRIAL: bool = option_env!("KHORT_TRIAL").is_some();
+const ID: &str = if TRIAL { "khort-proba" } else { "khort" };
 const SIZE: Vec2 = vec2(720.0, 448.0);
 const SIDE: f32 = 264.0;
 const fn c(r: u8, g: u8, b: u8) -> Color32 { Color32::from_rgb(r, g, b) }
@@ -24,7 +27,6 @@ const DIM: Color32 = c(176, 180, 187);
 const BLUE: Color32 = c(47, 134, 240);
 const INK: Color32 = c(23, 24, 26);
 const LIGHT: Color32 = c(233, 235, 237);
-const GREEN: Color32 = c(37, 201, 139);
 const WARN: Color32 = c(255, 158, 120);
 fn bold(s: f32) -> FontId { FontId::new(s, FontFamily::Name("b".into())) }
 fn font(s: f32) -> FontId { FontId::proportional(s) }
@@ -36,11 +38,18 @@ struct Setup { step: Step, dir: PathBuf, update: bool, desk: bool, menu: bool, a
 fn installed() -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        let k = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).open_subkey(r"Software\khort").ok()?;
+        let k = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).open_subkey(format!(r"Software\{ID}")).ok()?;
         return Some(PathBuf::from(k.get_value::<String, _>("Dir").ok()?)).filter(|d| d.join("khort.exe").is_file());
     }
     #[cfg(not(windows))]
     None
+}
+/// Номер уже встановленої версії.
+fn version(id: &str) -> Option<String> {
+    #[cfg(windows)]
+    { return winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).open_subkey(format!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{id}")).ok()?.get_value::<String, _>("DisplayVersion").ok(); }
+    #[cfg(not(windows))]
+    { let _ = id; None }
 }
 fn wait_for(pid: u32) {
     #[cfg(windows)]
@@ -51,7 +60,35 @@ fn wait_for(pid: u32) {
     }
     let _ = pid;
 }
+/// Усі запущені khort, хоч звідки: просимо закритись, бо порт у них один. Передачі докачаються потім самі.
+fn quiet_others() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" { fn K32EnumProcesses(p: *mut u32, cb: u32, used: *mut u32) -> i32; fn OpenProcess(a: u32, i: i32, pid: u32) -> isize; fn QueryFullProcessImageNameW(h: isize, f: u32, s: *mut u16, n: *mut u32) -> i32; fn CloseHandle(h: isize) -> i32; }
+        let all = || {
+            let (mut p, mut used) = (vec![0u32; 4096], 0u32);
+            // SAFETY: розміри буферів передано разом із ними.
+            unsafe {
+                if K32EnumProcesses(p.as_mut_ptr(), 4 * p.len() as u32, &mut used) == 0 { return vec![]; }
+                p[..used as usize / 4].iter().filter_map(|pid| {
+                    let h = OpenProcess(0x1000, 0, *pid);
+                    if h == 0 { return None; }
+                    let (mut s, mut n) = (vec![0u16; 1024], 1024u32);
+                    let ok = QueryFullProcessImageNameW(h, 0, s.as_mut_ptr(), &mut n) != 0;
+                    CloseHandle(h);
+                    ok.then(|| PathBuf::from(String::from_utf16_lossy(&s[..n as usize])))
+                }).filter(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("khort.exe"))).collect::<Vec<_>>()
+            }
+        };
+        let v = all();
+        for e in &v { let _ = Command::new(e).arg("--quit").spawn(); }
+        let end = Instant::now() + Duration::from_secs(8);
+        while !v.is_empty() && !all().is_empty() && Instant::now() < end { std::thread::sleep(Duration::from_millis(250)); }
+    }
+}
 fn install(dir: &Path, args: &[&str]) -> Result<(), String> {
+    if TRIAL { quiet_others(); }
     let exe = dir.join("khort.exe");
     // Запущену програму Windows не дає відкрити на запис.
     let busy = || exe.is_file() && std::fs::OpenOptions::new().write(true).open(&exe).is_err();
@@ -65,6 +102,9 @@ fn install(dir: &Path, args: &[&str]) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(disk)?;
     // Спершу поруч, потім заміна: обірване встановлення не зіпсує стару версію.
     let new = dir.join("khort.new");
+    // Попередня програма лишається поруч: до неї можна повернутись із налаштувань.
+    let old = version(ID).filter(|v| v != env!("CARGO_PKG_VERSION"));
+    if let (Some(v), true) = (&old, exe.is_file()) { if std::fs::copy(&exe, dir.join("khort-prev.exe")).is_ok() { let _ = std::fs::write(dir.join("prev.txt"), v); } }
     let put = || -> std::io::Result<()> { let mut f = std::fs::File::create(&new)?; std::io::Write::write_all(&mut f, EXE)?; f.sync_all()?; drop(f); std::fs::rename(&new, &exe) };
     put().map_err(|e| { let _ = std::fs::remove_file(&new); disk(e) })?;
     let _ = std::fs::write(dir.join("LICENSES.txt"), LICENSES);
@@ -96,7 +136,7 @@ impl Setup {
         let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
         let a: Vec<String> = std::env::args().skip(1).collect();
         let silent = (old.is_some() && a.first().is_some_and(|x| x == "--update")).then(|| a.get(1).and_then(|p| p.parse().ok()).unwrap_or(0));
-        Self { step: Step::Choose, update: old.is_some(), dir: old.unwrap_or_else(|| base.join("Programs").join("khort")), desk: false, menu: true, auto_start: true, wall: true, lang: None, picked: None, silent, begun: false }
+        Self { step: Step::Choose, update: old.is_some(), dir: old.unwrap_or_else(|| base.join("Programs").join(ID)), desk: false, menu: true, auto_start: true, wall: true, lang: None, picked: None, silent, begun: false }
     }
     fn button(ui: &egui::Ui, r: Rect, text: &str, main: bool) -> bool {
         let q = ui.interact(r, ui.id().with(text), Sense::click());
@@ -114,7 +154,7 @@ impl Setup {
         p.text(at + vec2(12.0, 14.0), Align2::LEFT_CENTER, title, bold(13.5), TEXT);
         p.text(at + vec2(12.0, 32.0), Align2::LEFT_CENTER, note, font(12.5), DIM);
         let s = Rect::from_center_size(pos2(r.right() - 32.0, r.center().y), vec2(40.0, 22.0));
-        p.rect_filled(s, 7.0, if *on { GREEN } else { c(134, 138, 146) });
+        p.rect_filled(s, 7.0, if *on { LIGHT } else { c(134, 138, 146) });
         p.rect_filled(Rect::from_min_size(pos2(if *on { s.right() - 17.0 } else { s.left() + 3.0 }, s.top() + 3.0), vec2(14.0, 16.0)), 4.0, INK);
         if q.clicked() { *on ^= true; }
     }
@@ -151,7 +191,7 @@ impl eframe::App for Setup {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         if let Some(r) = &self.picked { match r.try_recv() {
             // Завжди власна підтека, щоб не змішатися з чужими файлами.
-            Ok(d) => { self.dir = if d.file_name().is_some_and(|n| n.eq_ignore_ascii_case("khort")) { d } else { d.join("khort") }; self.picked = None; }
+            Ok(d) => { self.dir = if d.file_name().is_some_and(|n| n.eq_ignore_ascii_case(ID)) { d } else { d.join(ID) }; self.picked = None; }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => self.picked = None,
             Err(_) => {}
         } }
@@ -171,8 +211,8 @@ impl eframe::App for Setup {
             p.rect_filled(side, 0.0, PANEL);
             logo(&p, Rect::from_center_size(side.center() - vec2(0.0, 62.0), Vec2::splat(128.0)));
             p.text(side.center() + vec2(0.0, 38.0), Align2::CENTER_CENTER, "khort", bold(34.0), TEXT);
-            p.text(side.center() + vec2(0.0, 68.0), Align2::CENTER_CENTER, t("Передача файлів між ПК", "File transfer between PCs"), font(13.5), DIM);
-            p.text(pos2(side.center().x, side.bottom() - 20.0), Align2::CENTER_CENTER, format!("{}, by gato", env!("CARGO_PKG_VERSION")), font(12.0), DIM);
+            p.text(side.center() + vec2(0.0, 68.0), Align2::CENTER_CENTER, t("Файли між вашими пристроями", "Files between your devices"), font(13.5), DIM);
+            p.text(pos2(side.center().x, side.bottom() - 20.0), Align2::CENTER_CENTER, format!("{}{}, by gato", env!("CARGO_PKG_VERSION"), if TRIAL { t(" проба", " trial") } else { "" }), font(12.0), DIM);
             let (x, w) = (full.left() + SIDE + 30.0, full.width() - SIDE - 60.0);
             let at = |y: f32| pos2(x, full.top() + y);
             let text = |y: f32, s: &str, col| { let g = p.layout(s.into(), font(14.0), col, w); let h = g.size().y; p.galley(at(y), g, col); h };
@@ -193,12 +233,12 @@ impl eframe::App for Setup {
                     if self.update { text(92.0, t("khort уже встановлено. Оновлю програму, а налаштування, історія й довірені пристрої залишаться.", "khort is already installed. The app will be updated; settings, history and trusted devices stay."), DIM); }
                     else {
                         let (ox, ow) = (pos2(x - 12.0, full.top() + 80.0), w + 24.0);
-                        Self::option(ui, ox, ow, t("Дозвіл у брандмауері", "Firewall permission"), t("Щоб інші ПК бачили цей. Windows спитає згоди", "So other PCs can see this one. Windows will ask"), &mut self.wall);
+                        Self::option(ui, ox, ow, t("Дозвіл у брандмауері", "Firewall permission"), t("Без нього інші не бачать цей ПК", "Without it others cannot see this PC"), &mut self.wall);
                         Self::option(ui, ox + vec2(0.0, 50.0), ow, t("Запускати разом із Windows", "Start with Windows"), t("Тихо, лише значок біля годинника", "Quietly, just an icon near the clock"), &mut self.auto_start);
                         Self::option(ui, ox + vec2(0.0, 100.0), ow, t("Пункт у меню Провідника", "Explorer menu item"), t("«Надіслати через khort» для файлів і папок", "“Send with khort” for files and folders"), &mut self.menu);
                         Self::option(ui, ox + vec2(0.0, 150.0), ow, t("Ярлик на робочому столі", "Desktop shortcut"), t("У меню «Пуск» він буде в будь-якому разі", "It will be in the Start menu either way"), &mut self.desk);
                         let r = Rect::from_min_size(at(306.0), vec2(w - 104.0, 34.0));
-                        p.text(at(293.0), Align2::LEFT_CENTER, t("Тека", "Folder"), font(12.5), DIM);
+                        p.text(at(293.0), Align2::LEFT_CENTER, t("Папка", "Folder"), font(12.5), DIM);
                         p.rect(r, 8.0, PANEL, Stroke::new(1.0_f32, LINE), StrokeKind::Inside);
                         let mut j = egui::text::LayoutJob::simple_singleline(self.dir.display().to_string(), font(12.5), TEXT);
                         j.wrap = egui::text::TextWrapping::truncate_at_width(r.width() - 22.0);
@@ -224,7 +264,7 @@ impl eframe::App for Setup {
                 }
                 Step::Done => {
                     p.text(at(56.0), Align2::LEFT_CENTER, t("Готово", "Done"), bold(22.0), TEXT);
-                    text(92.0, t("khort встановлено. Він працює у фоні: значок біля годинника. Встановіть його й на другому ПК, і вони побачать один одного.", "khort is installed. It runs in the background: look for the icon near the clock. Install it on the other PC too and they will find each other."), TEXT);
+                    text(92.0, t("khort встановлено. Він працює у фоні: значок біля годинника. Щоб додати телефон, натисніть там «Новий пристрій», а тут «Отримати».", "khort is installed. It runs in the background: look for the icon near the clock. To add a phone, tap “New device” there and “Receive” here."), TEXT);
                     if Self::button(ui, foot, t("Запустити khort", "Start khort"), true) || enter { self.run(); ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
                 }
                 Step::Failed(e) => {
@@ -243,7 +283,7 @@ fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     // Без вікна: khort-setup.exe --silent [--desktop …]
     if a.first().is_some_and(|x| x == "--silent") {
-        let dir = installed().unwrap_or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Programs").join("khort"));
+        let dir = installed().unwrap_or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Programs").join(ID));
         let r = install(&dir, &a[1..].iter().map(String::as_str).collect::<Vec<_>>());
         std::process::exit(r.is_err() as i32);
     }

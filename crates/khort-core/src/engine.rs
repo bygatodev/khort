@@ -32,6 +32,22 @@ pub struct Settings {
     pub toast_hide: bool, pub sound: bool, pub awake: bool, pub metered: bool, pub sendto: bool,
     /// Встановлювати оновлення самому, коли вікно сховане й нічого не передається.
     pub update_auto: bool,
+    /// Вигляд. 0: як у системі, 1: світлий, 2: темний.
+    pub theme: u8,
+    /// Захищений режим: нас бачать і до нас пишуть лише довірені.
+    pub safe: bool,
+    /// Скільки хвилин світить маячок. Скільки діє довіра: 0 завжди, 1 тиждень, 2 день.
+    pub beacon: u8, pub term: u8,
+    /// Відбиток або PIN перед чатом і новим пристроєм.
+    pub lock: bool,
+    /// Листування: 0 зберігати, 1 день, 2 до закриття чату.
+    pub vanish: u8,
+    /// Папка, з якої нове йде саме, і кому. Порожньо: вимкнено.
+    pub auto_dir: PathBuf, pub auto_to: String,
+    /// Отриманий знімок екрана одразу лягає в буфер обміну.
+    pub shot_clip: bool,
+    /// Масштаб вікон у відсотках.
+    pub zoom: u16,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -39,7 +55,7 @@ impl Default for Settings {
             path: 0, ap: true, bt: true, localsend: false, limit: false, limit_mb: 20, autostart: true, menu: true, notify: true, lang: String::new(), update: true,
             key_send: "Ctrl+Alt+V".into(), key_open: "Ctrl+Alt+K".into(), ready: false, seen: String::new(), picked: vec![],
             key_to: String::new(), key_files: "Ctrl+Alt+S".into(), see_lan: 0, see_near: 1, see_vpn: 1, hide_name: false, near: true, auto_join: true, near_wifi: true,
-            show_progress: true, autoclose: true, close_after: 5, close_bad: false, toast_hide: true, sound: false, awake: true, metered: true, sendto: true, update_auto: false }
+            show_progress: true, autoclose: true, close_after: 5, close_bad: false, toast_hide: true, sound: false, awake: true, metered: true, sendto: true, update_auto: false, theme: 0, safe: false, beacon: 2, term: 0, lock: false, vanish: 0, auto_dir: PathBuf::new(), auto_to: String::new(), shot_clip: true, zoom: 100 }
     }
 }
 /// Те, що khort пам'ятає про пристрій.
@@ -53,10 +69,46 @@ pub struct Known { pub id: String, pub name: String, pub trusted: bool, pub fav:
     /// Коли востаннє був у мережі.
     pub last: u64,
     /// Адреси у VPN, адреса Bluetooth і спільний секрет: ними поділився сам довірений пристрій.
-    pub far: Vec<SocketAddr>, pub bt: u64, pub secret: Option<[u8; 32]> }
+    pub far: Vec<SocketAddr>, pub bt: u64, pub secret: Option<[u8; 32]>,
+    /// «phone», «laptop» або порожньо.
+    pub kind: String,
+    /// Попередній ключ пари: відповідь із новим могла не дійти.
+    pub old: Option<[u8; 32]>, pub feats: u32,
+    /// Доки діє довіра. 0: завжди.
+    pub until: u64,
+    /// Програми, яким людина дозволила говорити з цим пристроєм («potik»).
+    pub apps: Vec<String> }
+/// Повідомлення в чаті.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Msg { pub id: String, pub out: bool, pub time: u64, pub text: String, /// Доставлено (своє) або прочитано (чуже).
+    pub ok: bool, /// Це файл, а не слова: `text` його назва, тут лежить отримане.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub file: Option<Vec<PathBuf>>,
+    /// На яке повідомлення це відповідь.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub re: Option<String>,
+    /// Виправлене; видалене в обох (тексту вже немає).
+    #[serde(default, skip_serializing_if = "not")] pub edited: bool, #[serde(default, skip_serializing_if = "not")] pub gone: bool,
+    /// Виправлення або видалення ще не дійшло.
+    #[serde(default, skip_serializing_if = "not")] pub todo: bool,
+    /// Уже пробували доставити: інший міг його отримати, навіть якщо відповідь загубилась.
+    #[serde(default, skip_serializing_if = "not")] tried: bool,
+    /// Чат очищено, але видалення ще має дійти: на екрані цього немає.
+    #[serde(default, skip_serializing_if = "not")] hid: bool }
+fn not(b: &bool) -> bool { !*b }
+impl Msg {
+    fn new(id: String, out: bool, text: String, ok: bool) -> Self { Self { id, out, time: now(), text, ok, file: None, re: None, edited: false, gone: false, todo: false, tried: false, hid: false } }
+    /// Є що нести на той бік.
+    fn waits(&self) -> bool { self.out && (!self.ok || self.todo) }
+    /// Виправляти й видаляти в обох можна лише власні слова: у файлів на кожному боці свій номер.
+    pub fn mine(&self) -> bool { self.out && self.file.is_none() && !self.gone }
+}
 /// Пристрій у списку: відомий, видимий зараз або обидва.
+/// Наслідок перевірки зв'язку. back None: той не вміє подзвонити назад.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Check { pub seen: bool, pub out: bool, pub back: Option<bool>, pub via: Option<Channel>, pub ms: u64 }
 #[derive(Clone, Debug)]
-pub struct Device { pub id: DeviceId, pub name: String, pub trusted: bool, pub fav: bool, pub group: String, pub mac: String, pub speed: u64, pub addrs: Vec<SocketAddr>, pub via: Option<Channel>, pub localsend: bool, pub last: u64 }
+pub struct Device { pub id: DeviceId, pub name: String, pub trusted: bool, pub fav: bool, pub group: String, pub mac: String, pub speed: u64, pub addrs: Vec<SocketAddr>, pub via: Option<Channel>, pub localsend: bool, pub last: u64, pub kind: String, /// Приймаємо від нього без запиту.
+    pub auto: bool, pub until: u64, /// Скільки повідомлень не прочитано.
+    pub unread: usize }
 impl Device { pub fn online(&self) -> bool { self.via.is_some() } }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
@@ -67,10 +119,15 @@ pub struct Record { pub time: u64, pub out: bool, pub what: String, pub id: Stri
 
 /// Передача, яку видно на екрані.
 #[derive(Clone)]
-pub struct Transfer { pub uid: u64, pub out: bool, pub what: String, pub id: DeviceId, pub name: String, pub code: String, pub state: State, pub why: String, pub via: Option<Channel>, pub total: u64, pub done: u64, pub speed: f64, pub paths: Vec<PathBuf>, pub ended: Option<Instant>, again: Vec<PathBuf>, text: Option<String>, key: [u8; 32], progress: Option<Arc<Progress>>, mark: (Instant, u64), have: u64, fresh: bool }
+pub struct Transfer { pub uid: u64, pub out: bool, pub what: String, pub id: DeviceId, pub name: String, pub code: String, pub state: State, pub why: String, pub via: Option<Channel>, pub total: u64, pub done: u64, pub speed: f64, pub paths: Vec<PathBuf>, pub ended: Option<Instant>, again: Vec<PathBuf>, text: Option<String>, key: [u8; 32], progress: Option<Arc<Progress>>, mark: (Instant, u64), have: u64, fresh: bool, /// Пауза на боці отримувача. None: не вміємо (LocalSend); true: її зробили ми.
+    hold: Option<bool>, /// Коли почалась: щоб потім сказати, скільки тривала.
+    pub begun: Instant, /// Паузу зробив інший бік.
+    pub theirs: bool }
 impl Transfer {
     pub fn live(&self) -> bool { matches!(self.state, State::Waiting | State::Active | State::Broken | State::Paused) }
-    pub fn can_pause(&self) -> bool { self.progress.is_some() && matches!(self.state, State::Active | State::Broken | State::Paused) }
+    pub fn can_pause(&self) -> bool { !self.theirs && (self.progress.is_some() || self.hold.is_some()) && matches!(self.state, State::Active | State::Broken | State::Paused) }
+    /// Скільки тривала передача, у секундах.
+    pub fn took(&self) -> u64 { self.ended.unwrap_or_else(Instant::now).duration_since(self.begun).as_secs() }
     pub fn left(&self) -> Option<u64> { (self.speed > 1.0 && self.state == State::Active).then(|| ((self.total.saturating_sub(self.done)) as f64 / self.speed).ceil() as u64) }
 }
 pub struct Request { pub uid: u64, pub from: DeviceId, pub name: String, pub ip: IpAddr, pub via: Channel, pub code: String, /// Файли без тек, із номером у пропозиції.
@@ -88,9 +145,10 @@ pub enum Pair { /// Шукаємо шлях до нього.
     Joining, Code(String), /// Ми підтвердили, чекаємо на іншого.
     Waiting, Done, Failed(String) }
 #[derive(Clone, Debug)]
-pub struct Meeting { pub uid: u64, pub id: DeviceId, pub name: String, pub state: Pair, answer: Option<bool> }
+pub struct Meeting { pub uid: u64, pub id: DeviceId, pub name: String, pub state: Pair, answer: Option<bool>, /// Почали ми, а не нас покликали.
+    pub ours: bool }
 
-pub enum Event { Request, Text { from: String, text: String, copy: bool }, Received { from: String, what: String, paths: Vec<PathBuf>, trusted: bool }, Sent { to: String, what: String }, Failed { name: String, what: String, why: String, out: bool } }
+pub enum Event { Request, Chat { id: DeviceId, from: String, text: String }, Text { from: String, text: String, copy: bool }, Received { from: String, what: String, paths: Vec<PathBuf>, trusted: bool }, Sent { to: String, what: String }, Failed { name: String, what: String, why: String, out: bool } }
 
 #[derive(Serialize, Deserialize, Clone)]
 struct Queued { uid: u64, id: String, name: String, what: Payload,
@@ -102,6 +160,8 @@ struct Queued { uid: u64, id: String, name: String, what: Payload,
 pub trait Platform: Send + Sync {
     /// Канал Bluetooth до пристрою: місцева адреса мосту.
     fn bluetooth(&self, _id: DeviceId) -> Option<SocketAddr> { None }
+    /// Те саме за адресою з QR-коду: оголошення чути не обов'язково.
+    fn bluetooth_at(&self, _mac: u64) -> Option<SocketAddr> { None }
     fn near(&self) -> Vec<(DeviceId, String, Channel)> { vec![] }
     /// Підняти точку доступу й покликати в неї пристрій. false: не вдалося.
     fn call(&self, _id: DeviceId, _secret: Option<[u8; 32]>) -> bool { false }
@@ -117,7 +177,24 @@ pub trait Platform: Send + Sync {
 pub struct NoPlatform;
 impl Platform for NoPlatform {}
 
+/// (хто, назва, програма) → канал до програми на цьому ПК.
+pub type AppDoor = Arc<dyn Fn(DeviceId, &str, &str) -> Option<recv::AppCall> + Send + Sync>;
 pub struct Engine {
+    apps: Mutex<Option<AppDoor>>,
+    /// Разове слово з нашого QR-коду або NFC.
+    invite: Mutex<String>, port: u16,
+    door: guard::Door,
+    chats: Mutex<HashMap<String, Vec<Msg>>>,
+    /// Кому саме зараз доставляємо повідомлення і коли пробувати знову.
+    talks: Mutex<HashMap<DeviceId, Option<Instant>>>,
+    /// Який чат відкрито просто зараз: нове в ньому вже прочитане.
+    pub reading: Mutex<Option<DeviceId>>,
+    /// Захищений режим увімкнула компанія: вимкнути його тут не можна.
+    pub forced: AtomicBool,
+    /// Чи пускає нас брандмауер: так каже довірений, який подзвонив назад.
+    pub inbound: Mutex<Option<bool>>, watch: Mutex<Option<crate::watch::Seen>>, asked: Mutex<Option<Instant>>,
+    /// Строк довіри для знайомства, яке зараз триває.
+    pub term: std::sync::atomic::AtomicU8,
     pub me: Arc<Identity>,
     dir: PathBuf,
     settings: Mutex<Settings>,
@@ -135,8 +212,8 @@ pub struct Engine {
     net: Mutex<Net>,
     stop: AtomicBool,
     checking: AtomicBool,
-    /// Видно всім до цієї миті.
-    open: Mutex<Option<Instant>>,
+    /// До якої миті відкрито знайомство. true: ще й видно всім (маячок); false: лише тому, хто прочитає код.
+    open: Mutex<Option<(Instant, bool)>>,
     meeting: Mutex<Option<Meeting>>,
     /// Коли востаннє мінялися адресами.
     cards: Mutex<HashMap<DeviceId, Instant>>,
@@ -181,6 +258,11 @@ fn write<T: Serialize>(p: &Path, v: &T, secret: bool) {
     };
     let _ = write();
 }
+fn hex(b: &[u8]) -> String { b.iter().map(|b| format!("{b:02x}")).collect() }
+fn fresh_id() -> String { hex(&wire::random()[..16]) }
+fn bytes(id: &str) -> Option<[u8; 16]> { (0..16).filter_map(|i| u8::from_str_radix(id.get(2 * i..2 * i + 2)?, 16).ok()).collect::<Vec<u8>>().try_into().ok() }
+/// Чужий текст: без керівних знаків і не довший за дозволене.
+fn clean(text: &str) -> String { text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).take(10_000).collect() }
 pub fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
 fn title(files: &[wire::Entry]) -> String {
     let tops: Vec<_> = files.iter().filter(|f| !f.path.contains('/')).collect();
@@ -199,9 +281,10 @@ impl Engine {
         if s.dest.as_os_str().is_empty() { s.dest = dest; }
         let queue: Vec<Queued> = load_kept(&dir.join("queue.json"));
         let first = queue.iter().map(|q| q.uid).max().unwrap_or(0) + 1;
-        let e = Arc::new(Self { me, dir: dir.into(), known: Mutex::new(load_kept(&dir.join("devices.json"))), history: Mutex::new(load_kept(&dir.join("history.json"))), queue: Mutex::new(queue), transfers: Default::default(), requests: Default::default(), events: Default::default(), manual: Default::default(), uid: AtomicU64::new(first), limit: Limiter::default(), wake: Mutex::new(None), platform: OnceLock::new(), net: Default::default(), stop: AtomicBool::new(false), checking: AtomicBool::new(false), open: Default::default(), meeting: Default::default(), cards: Default::default(), called: Default::default(), refused: Default::default(), trouble: Mutex::new(None), settings: Mutex::new(s) });
+        let e = Arc::new(Self { apps: Mutex::new(None), invite: Default::default(), port, me, door: Default::default(), chats: Mutex::new(load_kept(&dir.join("chat.json"))), talks: Default::default(), reading: Default::default(), forced: AtomicBool::new(false), inbound: Default::default(), watch: Default::default(), asked: Default::default(), term: Default::default(), dir: dir.into(), known: Mutex::new(load_kept(&dir.join("devices.json"))), history: Mutex::new(load_kept(&dir.join("history.json"))), queue: Mutex::new(queue), transfers: Default::default(), requests: Default::default(), events: Default::default(), manual: Default::default(), uid: AtomicU64::new(first), limit: Limiter::default(), wake: Mutex::new(None), platform: OnceLock::new(), net: Default::default(), stop: AtomicBool::new(false), checking: AtomicBool::new(false), open: Default::default(), meeting: Default::default(), cards: Default::default(), called: Default::default(), refused: Default::default(), trouble: Mutex::new(None), settings: Mutex::new(s) });
         let _ = e.platform.set(platform);
         e.apply_limit();
+        e.visibility();
         recv::sweep(&e.settings().dest);
         let h: Arc<dyn Handler> = Arc::new(Hook(Arc::downgrade(&e)));
         let nm = e.settings().name;
@@ -215,18 +298,26 @@ impl Engine {
             Ok(d) => e.net.lock().unwrap().disc = Some(d),
             Err(x) => { e.trouble.lock().unwrap().get_or_insert(format!("пошук не працює: {x}")); }
         }
+        // Вставлений, але так і не надісланий знімок екрана нікому не потрібен.
+        { let v: Vec<_> = std::fs::read_dir(e.shots()).into_iter().flatten().flatten().map(|f| f.path()).collect(); e.drop_shots(&v); }
         e.localsend_on(ls_port);
         e.visibility();
         let w = Arc::downgrade(&e);
         std::thread::spawn(move || {
             let mut tick = 0u32;
+            let mut seen = None;
             loop {
                 std::thread::sleep(Duration::from_millis(500));
                 let Some(e) = w.upgrade() else { return };
                 if e.stop.load(SeqCst) { return; }
                 e.tick();
+                // Маячок згас: замовкаємо одразу, а не з наступним обходом.
+                let now = e.see();
+                if seen.replace(now) != Some(now) { e.visibility(); }
                 tick += 1;
-                if tick.is_multiple_of(4) { e.run_queue(); e.visibility(); e.hang(); }
+                if tick.is_multiple_of(20) { e.mend(); }
+                if tick.is_multiple_of(10) { e.feed(); }
+                if tick.is_multiple_of(4) { e.expire(); e.run_queue(); e.visibility(); e.hang(); e.talk(); }
                 if tick.is_multiple_of(7200) { recv::sweep(&e.settings().dest); }
                 if tick % 20 == 5 && !e.checking.swap(true, SeqCst) { std::thread::spawn(move || { e.remember(); e.checking.store(false, SeqCst); }); }
             }
@@ -243,12 +334,14 @@ impl Engine {
     fn os(&self) -> &dyn Platform { self.platform.get().unwrap().as_ref() }
     fn localsend_on(self: &Arc<Self>, port: u16) {
         let s = self.settings();
-        let ls = s.localsend.then(|| LocalSend::start(self.me.clone(), &s.name, port, Arc::new(Hook(Arc::downgrade(self)))).ok()).flatten().map(Arc::new);
+        let ls = (s.localsend && !s.safe).then(|| LocalSend::start(self.me.clone(), &s.name, port, Arc::new(Hook(Arc::downgrade(self)))).ok()).flatten().map(Arc::new);
         self.net.lock().unwrap().ls = ls;
     }
 
     // ---- налаштування
-    pub fn settings(&self) -> Settings { self.settings.lock().unwrap().clone() }
+    pub fn settings(&self) -> Settings { let mut s = self.settings.lock().unwrap().clone(); s.safe |= self.forced.load(SeqCst); s }
+    /// Правило компанії: захищений режим завжди.
+    pub fn force(self: &Arc<Self>, on: bool) { if self.forced.swap(on, SeqCst) != on { self.localsend_on(localsend::PORT); self.visibility(); } }
     pub fn set(self: &Arc<Self>, s: Settings) {
         let old = std::mem::replace(&mut *self.settings.lock().unwrap(), s.clone());
         if old == s { return; }
@@ -261,24 +354,52 @@ impl Engine {
             if let Some(d) = &n.disc { d.rename(&s.name); }
             if let Some(l) = &n.ls { l.rename(&s.name); }
         }
-        if old.localsend != s.localsend { self.localsend_on(localsend::PORT); }
+        if old.safe != s.safe { *self.open.lock().unwrap() = None; self.visibility(); }
+        if (old.localsend, old.safe) != (s.localsend, s.safe) { self.localsend_on(localsend::PORT); }
     }
     fn apply_limit(&self) { let s = self.settings(); self.limit.per_sec.store(if s.limit { s.limit_mb.max(1) as u64 * 1_000_000 } else { 0 }, SeqCst); }
 
     // ---- видимість
     /// Скільки ще секунд нас видно всім.
-    pub fn open_left(&self) -> u64 { self.open.lock().unwrap().map_or(0, |t| t.saturating_duration_since(Instant::now()).as_secs()) }
-    pub fn open_for(&self, d: Duration) { *self.open.lock().unwrap() = (!d.is_zero()).then(|| Instant::now() + d); self.visibility(); }
+    pub fn open_left(&self) -> u64 { self.open.lock().unwrap().map_or(0, |t| t.0.saturating_duration_since(Instant::now()).as_secs()) }
+    /// Маячок: на цей час нас бачать усі поруч.
+    pub fn open_for(&self, d: Duration) { self.open_as(d, true) }
+    /// Показуємо код: у захищеному режимі ніхто, крім того, хто його прочитає, нас не помітить.
+    pub fn open_code(&self, d: Duration) { let safe = self.settings().safe; self.open_as(d, !safe) }
+    fn open_as(&self, d: Duration, all: bool) {
+        *self.open.lock().unwrap() = (!d.is_zero()).then(|| (Instant::now() + d, all));
+        // Старий код більше не діє: новий показ починається з нового слова.
+        if d.is_zero() { self.invite.lock().unwrap().clear(); }
+        self.visibility();
+    }
+    /// Маячок світить: нас видно всім.
+    pub fn beacon(&self) -> bool { self.open.lock().unwrap().is_some_and(|t| t.1 && t.0 > Instant::now()) }
     pub fn see(&self) -> See {
         let s = self.settings();
-        if self.open_left() > 0 { See { lan: 0, near: 0, vpn: s.see_vpn, hide: false } } else { See { lan: s.see_lan, near: s.see_near, vpn: s.see_vpn, hide: s.hide_name } }
+        if self.beacon() { See { lan: 0, near: 0, vpn: s.see_vpn, hide: false, quiet: false } }
+        else if s.safe { See { lan: s.see_lan.max(1), near: s.see_near.max(1), vpn: s.see_vpn.max(1), hide: true, quiet: true } }
+        else { See { lan: s.see_lan, near: s.see_near, vpn: s.see_vpn, hide: s.hide_name, quiet: false } }
     }
-    pub fn trusted_ids(&self) -> Vec<DeviceId> { self.known.lock().unwrap().iter().filter(|k| k.trusted).filter_map(|k| DeviceId::parse(&k.id)).collect() }
+    /// Довірені з ключами пар. Ключ рахуємо, лише якщо і той пристрій уміє ним користуватись.
+    fn friends(&self) -> Vec<Friend> { let t = now(); self.known.lock().unwrap().iter().filter(|k| k.good(t)).filter_map(|k| Some((DeviceId::parse(&k.id)?, k.secret.filter(|_| k.feats & guard::KNOCK != 0)))).collect() }
+    /// Мітка для ефіру: там місця лише на одну, тож по черзі для кожного знайомого.
+    pub fn air_tag(&self) -> [u8; 16] {
+        let (f, safe, h) = (self.friends(), self.settings().safe, near::hour());
+        let mut v: Vec<_> = f.iter().filter_map(|f| f.1).take(10).map(|k| guard::tag(&k, &self.me.id, h)).collect();
+        if !safe && f.iter().any(|f| f.1.is_none()) { v.push(near::tag(&self.me.id, h)); }
+        // Нема кому: випадкова, щоб не видати, що знайомих немає.
+        if v.is_empty() { return wire::random()[..16].try_into().unwrap(); }
+        v[(now() / 2) as usize % v.len()]
+    }
+    /// Хто з довірених каже цю мітку.
+    pub fn whose(&self, t: &[u8]) -> Option<DeviceId> { whose(t, &self.friends()) }
+    pub fn trusted_ids(&self) -> Vec<DeviceId> { let t = now(); self.known.lock().unwrap().iter().filter(|k| k.good(t)).filter_map(|k| DeviceId::parse(&k.id)).collect() }
     pub fn known(&self, id: DeviceId) -> Option<Known> { let s = id.to_string(); self.known.lock().unwrap().iter().find(|k| k.id == s).cloned() }
     pub fn metered(&self) -> bool { self.os().metered() }
     fn visibility(&self) {
-        let (s, ids) = (self.see(), self.trusted_ids());
-        if let Some(d) = &self.net.lock().unwrap().disc { d.show(s, ids); }
+        let (s, f) = (self.see(), self.friends());
+        *self.me.knocks.lock().unwrap() = f.iter().filter_map(|f| Some((f.0, f.1?))).collect();
+        if let Some(d) = &self.net.lock().unwrap().disc { d.show(s, f); }
     }
 
     // ---- знайомство
@@ -291,12 +412,14 @@ impl Engine {
         m.answer = Some(ok);
         if !ok || matches!(m.state, Pair::Done | Pair::Failed(_)) { *g = None; }
     }
-    fn begin_meeting(&self, id: DeviceId, name: &str, state: Pair) -> Option<u64> {
+    fn begin_meeting(&self, id: DeviceId, name: &str, state: Pair, ours: bool) -> Option<u64> {
         let mut g = self.meeting.lock().unwrap();
         // Одне знайомство водночас; закінчене поступається новому, а виклик у точку доступу переходить у звіряння коду.
-        if g.as_ref().is_some_and(|m| !matches!(m.state, Pair::Done | Pair::Failed(_)) && !((m.id == id || m.id.0 == [0; 32]) && matches!(m.state, Pair::Joining))) { return None; }
+        // Обидва натиснули водночас: веде той, чий id менший, а другий поступається його виклику.
+        let yield_ = !ours && g.as_ref().is_some_and(|m| m.ours && m.id == id && self.me.id.0 > id.0);
+        if !yield_ && g.as_ref().is_some_and(|m| !matches!(m.state, Pair::Done | Pair::Failed(_)) && !((m.id == id || m.id.0 == [0; 32]) && matches!(m.state, Pair::Joining))) { return None; }
         let uid = self.uid.fetch_add(1, SeqCst);
-        *g = Some(Meeting { uid, id, name: name.into(), state, answer: None });
+        *g = Some(Meeting { uid, id, name: name.into(), state, answer: None, ours });
         drop(g);
         self.events.lock().unwrap().push(Event::Request);
         self.wake();
@@ -312,9 +435,10 @@ impl Engine {
         false
     }
     /// «З'єднатися»: знайти шлях, показати код, після двох «збігається» довіряти.
-    pub fn pair(self: &Arc<Self>, id: DeviceId) {
-        let Some(d) = self.device(id) else { return };
-        let Some(uid) = self.begin_meeting(id, &d.name, Pair::Finding) else { return };
+    /// false: пристрій уже зник або зараз триває інше знайомство.
+    pub fn pair(self: &Arc<Self>, id: DeviceId) -> bool {
+        let Some(d) = self.device(id) else { return false };
+        let Some(uid) = self.begin_meeting(id, &d.name, Pair::Finding, true) else { return false };
         let e = self.clone();
         std::thread::spawn(move || {
             let ask = |n: &str, c: &str| {
@@ -326,22 +450,40 @@ impl Engine {
             };
             let r = send::pair(&e.me, &e.route(id), id, &e.settings().name, &ask);
             match r {
-                Ok(true) => { let n = e.meeting().map_or(d.name.clone(), |m| m.name); e.trust(id, &n); e.meet(uid, Pair::Done); }
-                Ok(false) => e.meet(uid, Pair::Failed("на іншому ПК не підтвердили код".into())),
+                Ok(Some((k, f))) => { let n = e.meeting().map_or(d.name.clone(), |m| m.name); e.befriend(id, &n, k, f); e.meet(uid, Pair::Done); }
+                Ok(None) => e.meet(uid, Pair::Failed("на іншому пристрої не підтвердили код".into())),
                 Err(SendError::Version) => e.meet(uid, Pair::Failed(SendError::Version.to_string())),
                 Err(_) => e.meet(uid, Pair::Failed("не вдалося з'єднатися".into())),
             }
         });
+        true
     }
     /// Покликати довіреного, якого не видно, у власну точку доступу. true: він відгукнувся.
     pub fn call(self: &Arc<Self>, id: DeviceId) -> bool { !self.route(id).is_empty() }
     /// Після трьох відмов п'ять хвилин мовчимо: незнайомець не має засипати вікнами чи підбирати код.
     fn pest(&self, ip: IpAddr) -> bool { let mut g = self.refused.lock().unwrap(); g.retain(|_, r| r.1.elapsed() < Duration::from_secs(300)); g.get(&ip).is_some_and(|r| r.0 >= 3) }
     fn refuse(&self, ip: IpAddr) { let mut g = self.refused.lock().unwrap(); if g.len() < 1024 { let r = g.entry(ip).or_insert((0, Instant::now())); r.0 += 1; r.1 = Instant::now(); } }
+    /// Довіряємо. Новий пристрій спершу завжди питає: приймати без запиту людина вмикає сама.
     fn trust(&self, id: DeviceId, name: &str) {
-        self.edit(id, name, |k| { k.trusted = true; if name != "khort" || k.name.is_empty() { k.name = name.into(); } });
+        let s = self.settings();
+        let until = match (s.safe, self.term.load(SeqCst)) { (true, 1) => now() + 7 * 86400, (true, 2) => now() + 86400, _ => 0 };
+        self.edit(id, name, |k| { if !k.trusted { k.ask = true; } k.trusted = true; k.until = until; if name != "khort" || k.name.is_empty() { k.name = name.into(); } });
         self.cards.lock().unwrap().remove(&id);
         self.visibility();
+    }
+    /// Знайомство завершено на обох: зберігаємо спільний ключ пари.
+    fn befriend(&self, id: DeviceId, name: &str, key: [u8; 32], feats: u32) {
+        self.edit(id, name, |k| { k.old = k.secret; k.secret = Some(key); k.feats = feats; });
+        self.trust(id, name);
+        // Познайомились: маячок і код більше не потрібні.
+        if self.settings().safe { self.open_for(Duration::ZERO); }
+    }
+    /// Строк довіри минув: пристрій зникає, наче його забули.
+    fn expire(&self) {
+        let t = now();
+        let v: Vec<_> = self.known.lock().unwrap().iter().filter(|k| k.trusted && !k.good(t)).filter_map(|k| DeviceId::parse(&k.id)).collect();
+        for id in v { self.forget(id); }
+        if self.settings().vanish == 1 { self.prune(|m| (!m.out || m.ok) && !m.todo && m.time + 86400 <= t); }
     }
     /// Нас кличе точка доступу. true: можна під'єднуватись. Довірений зі спільним секретом заходить без запиту.
     pub fn called(&self, c: &near::Call, name: &str) -> bool {
@@ -349,17 +491,17 @@ impl Engine {
         if c.sure && s.auto_join { return true; }
         if !s.near || (!c.sure && self.see().near != 0) { return false; }
         let id = c.from.unwrap_or(DeviceId([0; 32]));
-        let Some(uid) = self.begin_meeting(id, name, Pair::Called) else { return false };
+        let Some(uid) = self.begin_meeting(id, name, Pair::Called, false) else { return false };
         let ok = self.ask_meeting(uid, &|| true);
         if ok { self.meet(uid, Pair::Joining); } else { let mut g = self.meeting.lock().unwrap(); if g.as_ref().is_some_and(|m| m.uid == uid) { *g = None; } }
         ok
     }
     pub fn call_failed(&self) { if let Some(u) = self.meeting().filter(|m| m.state == Pair::Joining).map(|m| m.uid) { self.meet(u, Pair::Failed("не вдалося з'єднатися".into())); } }
-    fn card(&self) -> wire::Card { wire::Card { far: if self.settings().see_vpn < 2 { far().into_iter().map(|i| SocketAddr::new(i, PORT)).collect() } else { vec![] }, bt: self.os().bt_mac(), half: wire::random(), ok: true } }
+    fn card(&self) -> wire::Card { wire::Card { far: if self.settings().see_vpn < 2 { far().into_iter().map(|i| SocketAddr::new(i, PORT)).collect() } else { vec![] }, bt: self.os().bt_mac(), half: wire::random(), ok: true, keep: Default::default(), feats: guard::FEATS } }
     fn learn(&self, id: DeviceId, theirs: &wire::Card, secret: [u8; 32]) {
         if !theirs.ok { return; }
         // Лише справжні адреси VPN: чужа підказка не має змусити стукати деінде.
-        self.edit(id, "", |k| { k.far = theirs.far.iter().filter(|a| !a.ip().is_loopback() && !a.ip().is_multicast()).take(4).copied().collect(); if theirs.bt != 0 { k.bt = theirs.bt; } k.secret = Some(secret); });
+        self.edit(id, "", |k| { k.far = theirs.far.iter().filter(|a| !a.ip().is_loopback() && !a.ip().is_multicast()).take(4).copied().collect(); if theirs.bt != 0 { k.bt = theirs.bt; } if theirs.feats & guard::KNOCK == 0 && k.feats & guard::KNOCK == 0 { k.secret = Some(secret); } });
     }
     /// Відпустити точку доступу, коли нею ніхто не користується.
     fn hang(&self) {
@@ -374,15 +516,18 @@ impl Engine {
         let mut m: HashMap<DeviceId, Device> = HashMap::new();
         for k in self.known.lock().unwrap().iter() {
             let Some(id) = DeviceId::parse(&k.id) else { continue };
-            m.insert(id, Device { id, last: k.last, name: if k.alias.is_empty() { k.name.clone() } else { k.alias.clone() }, trusted: k.trusted, fav: k.fav, group: k.group.clone(), mac: k.mac.clone(), speed: k.speed, addrs: vec![], via: None, localsend: false });
+            m.insert(id, Device { id, kind: k.kind.clone(), auto: k.trusted && !k.ask, until: k.until, unread: 0, last: k.last, name: if k.alias.is_empty() { k.name.clone() } else { k.alias.clone() }, trusted: k.trusted, fav: k.fav, group: k.group.clone(), mac: k.mac.clone(), speed: k.speed, addrs: vec![], via: None, localsend: false });
         }
-        let blank = |id, name: &str| Device { id, last: 0, name: name.into(), trusted: false, fav: false, group: String::new(), mac: String::new(), speed: 0, addrs: vec![], via: None, localsend: false };
+        let blank = |id, name: &str| Device { id, kind: String::new(), auto: false, until: 0, unread: 0, last: 0, name: name.into(), trusted: false, fav: false, group: String::new(), mac: String::new(), speed: 0, addrs: vec![], via: None, localsend: false };
         let path = self.settings().path;
         let (found, peers) = { let n = self.net.lock().unwrap(); (n.disc.as_ref().map(|d| d.list()).unwrap_or_default(), n.ls.as_ref().map(|l| l.list()).unwrap_or_default()) };
         for f in found {
+            // Щойно забутий довірений: його оголошення ще живе, але без назви він нікому нічого не скаже.
+            if f.name.is_empty() && !m.contains_key(&f.id) { continue; }
             let d = m.entry(f.id).or_insert_with(|| blank(f.id, &f.name));
             // Назву довіреного з оголошення не беремо: оголошення може підробити будь-хто.
             if !d.trusted && !f.name.is_empty() && self.known(f.id).is_none_or(|k| k.alias.is_empty()) { d.name = f.name; }
+            if !f.kind.is_empty() { d.kind = f.kind; }
             d.addrs.extend(f.addrs.iter().map(|a| a.0));
         }
         for (id, (name, a, _)) in self.manual.lock().unwrap().iter() { m.entry(*id).or_insert_with(|| blank(*id, name)).addrs.push(*a); }
@@ -398,11 +543,83 @@ impl Engine {
             }
             for p in peers { m.insert(p.id, Device { addrs: vec![p.addr], via: Some(channel(&p.addr)), localsend: true, ..blank(p.id, &p.info.alias) }); }
         }
+        { let c = self.chats.lock().unwrap(); for d in m.values_mut() { d.unread = c.get(&d.id.to_string()).map_or(0, |v| v.iter().filter(|m| !m.out && !m.ok).count()); } }
         let mut v: Vec<_> = m.into_values().collect();
         v.sort_by(|a, b| (!a.online(), !a.fav, !a.trusted, a.name.to_lowercase(), a.id.0).cmp(&(!b.online(), !b.fav, !b.trusted, b.name.to_lowercase(), b.id.0)));
         v
     }
+    /// Чи доходить: ми до нього і він до нас. Для кожного з довірених.
+    pub fn check(&self, id: DeviceId) -> Check {
+        let Some(d) = self.device(id) else { return Check::default() };
+        let addrs: Vec<_> = d.addrs.iter().filter(|a| !a.ip().is_loopback()).copied().collect();
+        if addrs.is_empty() { return Check { seen: d.online(), ..Default::default() }; }
+        match send::back(&self.me, &addrs, id, self.port()) {
+            Ok((back, a, took)) => { if back.is_some() { *self.inbound.lock().unwrap() = back; } Check { seen: true, out: true, back, via: Some(channel(&a)), ms: took.as_millis() as u64 } }
+            Err(_) => Check { seen: true, ..Default::default() },
+        }
+    }
+    /// Обмін через браузер. files порожній: лише прийняти.
+    pub fn web(self: &Arc<Self>, files: &[PathBuf], english: bool) -> Result<crate::web::Web, String> {
+        let s = self.settings();
+        if s.safe { return Err("У захищеному режимі браузер не працює".into()); }
+        let w = Arc::downgrade(self);
+        crate::web::Web::start(files, s.dest.clone(), &s.name, english, Box::new(move |p| {
+            let Some(e) = w.upgrade() else { return };
+            let (what, z) = (p.file_name().unwrap_or_default().to_string_lossy().into_owned(), p.metadata().map_or(0, |m| m.len()));
+            e.log(Record { time: now(), out: false, what: what.clone(), id: String::new(), name: "\u{2}web".into(), via: None, bytes: z, done: z, state: State::Done, why: String::new(), paths: vec![p.clone()], again: vec![], text: None });
+            e.events.lock().unwrap().push(Event::Received { from: "\u{2}web".into(), what, paths: vec![p], trusted: false });
+            e.wake();
+        })).map_err(|e| format!("не вдалося відкрити сторінку: {e}"))
+    }
+    /// Нове з папки, що надсилає сама.
+    fn feed(self: &Arc<Self>) {
+        let s = self.settings();
+        let (Some(id), false) = (DeviceId::parse(&s.auto_to), s.auto_dir.as_os_str().is_empty()) else { return };
+        // Отримане з тієї самої папки пішло б колом.
+        if !self.is_trusted(id) || s.dest.starts_with(&s.auto_dir) && s.dest == s.auto_dir { return; }
+        let p = self.dir.join("watch.json");
+        let mut g = self.watch.lock().unwrap();
+        let w = g.get_or_insert_with(|| load_kept(&p));
+        let was = (w.dir.clone(), w.files.len());
+        let Ok(v) = w.look(&s.auto_dir) else { return };
+        if !v.is_empty() || was != (w.dir.clone(), w.files.len()) { keep(&p, &*w); }
+        drop(g);
+        if !v.is_empty() { self.send(&[id], Payload::Files(v)); }
+    }
     pub fn device(&self, id: DeviceId) -> Option<Device> { self.devices().into_iter().find(|d| d.id == id) }
+    /// Обійти всю мережу й спитати кожну адресу.
+    pub fn search(&self) { if let Some(d) = &self.net.lock().unwrap().disc { d.search(); } }
+    pub fn searching(&self) -> Option<f32> { self.net.lock().unwrap().disc.as_ref().and_then(|d| d.searching()) }
+    /// Порт був зайнятий або мережі не було: пробуємо знову, щоб не довелося перезапускати програму.
+    fn mend(self: &Arc<Self>) {
+        let nm = self.settings().name;
+        {
+            let mut n = self.net.lock().unwrap();
+            if n.recv.is_some() && n.disc.is_some() { return; }
+            if n.recv.is_none() {
+                let Ok(r) = Receiver::start(self.me.clone(), ([0, 0, 0, 0], self.port).into(), &nm, Arc::new(Hook(Arc::downgrade(self)))) else { return };
+                n.recv = Some(r);
+                n.disc = None;
+            }
+            let tcp = n.recv.as_ref().map_or(0, |r| r.addr.port());
+            let Ok(d) = Discovery::start(self.me.id, &nm, tcp, PORT) else { return };
+            n.disc = Some(d);
+        }
+        *self.trouble.lock().unwrap() = None;
+        self.visibility();
+        self.wake();
+    }
+    /// Змінилася мережа телефона: старий сокет прив'язано до попередньої.
+    pub fn renew(&self) {
+        let nm = self.settings().name;
+        {
+            let mut n = self.net.lock().unwrap();
+            let tcp = n.recv.as_ref().map_or(0, |r| r.addr.port());
+            n.disc = None;
+            if let Ok(d) = Discovery::start(self.me.id, &nm, tcp, PORT) { n.disc = Some(d); }
+        }
+        self.visibility();
+    }
     pub fn refresh(&self) {
         let n = self.net.lock().unwrap();
         if let Some(d) = &n.disc { d.refresh(); }
@@ -416,35 +633,113 @@ impl Engine {
         f(&mut g[i]);
         keep(&self.dir.join("devices.json"), &*g);
     }
+    /// Дозволити чи заборонити програмі говорити з цим ПК. Заборона діє одразу, навіть посеред роботи.
+    pub fn allow_app(&self, id: DeviceId, name: &str, app: &str, on: bool) { self.edit(id, name, |k| { k.apps.retain(|a| a != app); if on { k.apps.push(app.into()); } }); }
+    pub fn app_ok(&self, id: DeviceId, app: &str) -> bool { let (s, t) = (id.to_string(), now()); self.known.lock().unwrap().iter().any(|k| k.id == s && k.good(t) && k.apps.iter().any(|a| a == app)) }
+    /// Канал до програми на іншому ПК. Мережу тут не будуємо: працює лише з тим, кого вже видно.
+    pub fn app_open(&self, id: DeviceId, app: &str) -> Result<recv::AppCall, String> {
+        if !self.app_ok(id, app) { return Err("у Хорті цій програмі ще не дозволено говорити з цим ПК".into()); }
+        let a = self.device(id).map(|d| d.addrs).unwrap_or_default(); if a.is_empty() { return Err("того ПК зараз не видно".into()); }
+        send::app(&self.me, &a, id, app)
+    }
+    /// Хто віддає канал самій програмі на цьому ПК.
+    pub fn on_app(&self, f: AppDoor) { *self.apps.lock().unwrap() = Some(f); }
     pub fn forget(&self, id: DeviceId) {
+        // Доступ зникає одразу, навіть посеред передачі.
+        let live: Vec<_> = self.transfers.lock().unwrap().iter().filter(|t| t.id == id && t.live()).map(|t| t.uid).collect();
+        for u in live { self.cancel(u); }
+        for q in self.requests.lock().unwrap().iter().filter(|q| q.from == id) { let _ = q.reply.send(Reply::No); }
+        { let mut c = self.chats.lock().unwrap(); if c.remove(&id.to_string()).is_some() { self.save_chats(&c); } }
         let mut g = self.known.lock().unwrap();
         g.retain(|k| k.id != id.to_string());
         keep(&self.dir.join("devices.json"), &*g);
+        drop(g);
         self.manual.lock().unwrap().remove(&id);
+        self.cards.lock().unwrap().remove(&id);
+        // Забутому не надсилаємо й того, що чекало в черзі.
+        { let mut q = self.queue.lock().unwrap(); q.retain(|x| x.fly || x.id != id.to_string()); self.save_queue(&q); }
+        self.visibility();
     }
-    fn is_trusted(&self, id: DeviceId) -> bool { let s = id.to_string(); self.known.lock().unwrap().iter().any(|k| k.trusted && k.id == s) }
+    fn is_trusted(&self, id: DeviceId) -> bool { let (s, t) = (id.to_string(), now()); self.known.lock().unwrap().iter().any(|k| k.good(t) && k.id == s) }
     /// Додати за IP: під'єднується, дізнається справжній id.
     pub fn add_ip(&self, text: &str) -> Result<DeviceId, String> {
         let t = text.trim();
         let a = t.parse::<SocketAddr>().or_else(|_| t.parse::<IpAddr>().map(|i| SocketAddr::new(i, PORT))).map_err(|_| "Це не схоже на IP-адресу".to_string())?;
-        let id = send::reach(&self.me, &[a], None).map_err(|_| "За цією адресою khort не відповідає".to_string())?.1;
-        if id == self.me.id { return Err("Це адреса цього ПК".into()); }
+        let id = self.who(a).ok_or("За цією адресою khort не відповідає")?;
+        if id == self.me.id { return Err("Це адреса цього самого пристрою".into()); }
         self.manual.lock().unwrap().insert(id, (t.into(), a, Instant::now()));
         self.edit(id, t, |k| k.addr = Some(a));
         Ok(id)
     }
+    /// Те, що показує QR-код і NFC: хто ми, де нас шукати й разове слово, з яким знайомляться без цифр.
+    pub fn link(&self) -> String {
+        let port = self.net.lock().unwrap().recv.as_ref().map_or(PORT, |r| r.addr.port());
+        // Першою та адреса, через яку йде мережа: на ПК бувають ще віртуальні адаптери. Мобільний інтернет не потрібен.
+        let main = std::net::UdpSocket::bind("0.0.0.0:0").and_then(|s| { s.connect("192.0.2.1:9")?; s.local_addr() }).map(|a| a.ip()).ok();
+        let mut v: Vec<_> = addresses().into_iter().filter(|a| !["rmnet", "ccmni", "pdp"].iter().any(|p| a.0.starts_with(p))).map(|a| a.1).collect();
+        v.sort_by_key(|a| (Some(*a) != main, !matches!(a, IpAddr::V4(i) if i.is_private())));
+        let v: Vec<_> = v.into_iter().take(6).map(|a| format!("{a}:{port}")).collect();
+        let mut w = self.invite.lock().unwrap();
+        if w.is_empty() { *w = wire::random()[..16].iter().map(|b| format!("{b:02x}")).collect(); }
+        let bt = match self.os().bt_mac() { 0 => String::new(), m => format!("b={m:012x}&") };
+        format!("khort://add?v=2&i={}&k={}&{bt}a={}", self.me.id, *w, v.join(","))
+    }
+    /// Додати за QR-кодом або NFC. Відповісти має саме той пристрій, чий код показано.
+    /// true: уже довіряємо одне одному; false: треба ще звірити цифри.
+    pub fn add_link(&self, text: &str) -> Result<(DeviceId, bool), String> {
+        let bad = || "Це не код khort".to_string();
+        let q = text.trim().strip_prefix("khort://add?").ok_or_else(bad)?;
+        let get = |k: &str| q.split('&').find_map(|p| p.strip_prefix(k)).unwrap_or_default();
+        let id = DeviceId::parse(get("i=")).ok_or_else(bad)?;
+        if id == self.me.id { return Err("Це код цього самого пристрою".into()); }
+        let v: Vec<SocketAddr> = get("a=").split(',').filter_map(|a| a.parse().ok()).take(8).collect();
+        let bt = u64::from_str_radix(get("b="), 16).unwrap_or(0) & 0xffff_ffff_ffff;
+        let my = self.settings().name;
+        let go = |v: &[SocketAddr]| if get("k=").is_empty() { send::reach(&self.me, v, Some(id)).map(|r| (None, r.2)) } else { send::touch(&self.me, v, id, &my, get("k="), get("v=") == "2") };
+        // Немає спільної мережі: телефон дзвонить ПК через Bluetooth.
+        let (got, a) = go(&v).or_else(|x| match (bt != 0).then(|| self.os().bluetooth_at(bt)).flatten() { Some(a) => go(&[a]), None => Err(x) }).map_err(|_| if bt != 0 { "Пристрій не відповідає. Увімкніть Bluetooth на обох або під'єднайте їх до однієї мережі Wi-Fi" } else { "Пристрій не відповідає. Перевірте, що обидва в одній мережі Wi-Fi" }.to_string())?;
+        // Міст Bluetooth тимчасовий: його адреса на потім не годиться.
+        if discovery::is_bluetooth(&a) { self.edit(id, "khort", |k| k.bt = bt); } else {
+            self.manual.lock().unwrap().insert(id, ("khort".into(), a, Instant::now()));
+            self.edit(id, "khort", |k| { k.addr = Some(a); if bt != 0 { k.bt = bt; } });
+        }
+        let Some((n, key)) = got else { return Ok((id, self.is_trusted(id))) };
+        let n = names::plain(&n, 60);
+        self.befriend(id, &n, key, if get("v=") == "2" { guard::KNOCK | guard::CHAT } else { 0 });
+        self.begin_meeting(id, &n, Pair::Done, true);
+        Ok((id, true))
+    }
+    pub fn port(&self) -> u16 { self.net.lock().unwrap().recv.as_ref().map_or(PORT, |r| r.addr.port()) }
+    pub fn name_at(&self, a: SocketAddr, id: DeviceId) -> Option<String> { send::name(&self.me, a, id).map(|n| names::plain(&n, 60)).filter(|n| !n.is_empty()) }
     /// Хто відповідає за цією адресою.
-    pub fn who(&self, a: SocketAddr) -> Option<DeviceId> { send::reach(&self.me, &[a], None).ok().map(|r| r.1) }
+    pub fn who(&self, a: SocketAddr) -> Option<DeviceId> {
+        if let Ok(r) = send::reach(&self.me, &[a], None) { return Some(r.1); }
+        // Захищений пристрій незнайомцю не відповідає. Може, це хтось із довірених: стукаємо ключем кожного.
+        let v: Vec<_> = self.friends().into_iter().filter(|f| f.1.is_some()).map(|f| f.0).collect();
+        v.chunks(8).find_map(|v| std::thread::scope(|s| {
+            let t: Vec<_> = v.iter().map(|id| s.spawn(move || send::knock_only(&self.me, a, *id))).collect();
+            t.into_iter().filter_map(|t| t.join().ok().flatten()).next()
+        }))
+    }
     /// Запам'ятати MAC і адресу довірених, щоб потім розбудити. Заодно перевірити додані за IP.
     fn remember(&self) {
+        let asked = *self.asked.lock().unwrap();
         for d in self.devices().into_iter().filter(|d| d.trusted) {
-            if d.online() && now().saturating_sub(d.last) > 60 { self.edit(d.id, "", |k| k.last = now()); }
+            if d.online() && now().saturating_sub(d.last) > 60 { self.edit(d.id, "", |k| { k.last = now(); if !d.kind.is_empty() { k.kind = d.kind.clone(); } }); }
             // Обмін адресами починає той, чий id менший: інакше секрети могли б розійтись.
             if !d.addrs.is_empty() && self.me.id.0 < d.id.0 && self.cards.lock().unwrap().get(&d.id).is_none_or(|t| t.elapsed() > Duration::from_secs(600)) {
                 self.cards.lock().unwrap().insert(d.id, Instant::now());
-                let mine = self.card();
-                if let Ok(c) = send::card(&self.me, &d.addrs, d.id, &mine) { self.learn(d.id, &c, mix(&mine.half, &c.half)); }
+                let mut mine = self.card();
+                let had = self.known(d.id).and_then(|k| k.secret);
+                if let Some(k) = &had { mine.keep = guard::print(k); }
+                if let Ok((c, fresh)) = send::card(&self.me, &d.addrs, d.id, &mine) {
+                    self.learn(d.id, &c, mix(&mine.half, &c.half));
+                    // Ключ міняємо, лише коли той бік підтвердив, що взяв саме його.
+                    if c.feats & guard::KNOCK != 0 { self.edit(d.id, "", |k| { k.feats = c.feats; if c.keep == guard::print(&fresh) { k.old = k.secret; k.secret = Some(fresh); } }); self.visibility(); }
+                }
             }
+            // Раз на десять хвилин питаємо когось, чи пускає нас наш брандмауер.
+            if d.online() && self.known(d.id).is_some_and(|k| k.feats & guard::BACK != 0) && asked.is_none_or(|t| t.elapsed() > Duration::from_secs(600)) { *self.asked.lock().unwrap() = Some(Instant::now()); self.check(d.id); }
             let Some(a) = d.addrs.iter().find(|a| matches!(channel(a), Channel::Lan | Channel::Wifi | Channel::Cable)) else { continue };
             if let Some(m) = self.os().mac(a.ip()).filter(|m| *m != d.mac) { self.edit(d.id, &d.name, |k| { k.mac = m; k.addr = Some(*a); }); }
         }
@@ -499,6 +794,8 @@ impl Engine {
     pub fn send(self: &Arc<Self>, to: &[DeviceId], what: Payload) -> Vec<u64> {
         to.iter().filter_map(|id| {
             let d = self.device(*id)?;
+            // Захищений режим: незнайомому не йде нічого.
+            if self.settings().safe && !d.trusted { return None; }
             let uid = self.uid.fetch_add(1, SeqCst);
             let fly = d.online();
             if !d.localsend {
@@ -512,8 +809,8 @@ impl Engine {
     }
     /// Буфер обміну на диск не пишемо ніколи: там бувають паролі. Він чекає лише в пам'яті.
     fn save_queue(&self, q: &[Queued]) { keep(&self.dir.join("queue.json"), &q.iter().filter(|x| !matches!(x.what, Payload::Clip(_))).collect::<Vec<_>>()); }
-    /// Черга для показу: номер, назва пристрою, що саме.
-    pub fn queued(&self) -> Vec<(u64, String, String)> { self.queue.lock().unwrap().iter().filter(|q| !q.fly).map(|q| (q.uid, q.name.clone(), label(&q.what))).collect() }
+    /// Черга для показу: номер, назва пристрою, що саме, id пристрою.
+    pub fn queued(&self) -> Vec<(u64, String, String, String)> { self.queue.lock().unwrap().iter().filter(|q| !q.fly).map(|q| (q.uid, q.name.clone(), label(&q.what), q.id.clone())).collect() }
     pub fn unqueue(&self, uid: u64) { let mut q = self.queue.lock().unwrap(); q.retain(|x| x.uid != uid); self.save_queue(&q); }
     fn run_queue(self: &Arc<Self>) {
         if self.queue.lock().unwrap().iter().all(|q| q.fly) { return; }
@@ -532,7 +829,7 @@ impl Engine {
         let p = Arc::new(Progress::default());
         let again = if let Payload::Files(v) = &what { v.clone() } else { vec![] };
         let text = if let Payload::Text(t) = &what { Some(t.chars().take(10_000).collect()) } else { None };
-        self.transfers.lock().unwrap().push(Transfer { uid, out: true, text, have: 0, fresh: false, what: label(&what), id: d.id, name: d.name.clone(), code: String::new(), state: State::Waiting, why: String::new(), via: d.via, total: 0, done: 0, speed: 0.0, paths: vec![], ended: None, again, key: [0; 32], progress: Some(p.clone()), mark: (Instant::now(), 0) });
+        self.transfers.lock().unwrap().push(Transfer { uid, out: true, text, have: 0, fresh: false, hold: None, begun: Instant::now(), theirs: false, what: label(&what), id: d.id, name: d.name.clone(), code: String::new(), state: State::Waiting, why: String::new(), via: d.via, total: 0, done: 0, speed: 0.0, paths: vec![], ended: None, again, key: [0; 32], progress: Some(p.clone()), mark: (Instant::now(), 0) });
         self.wake();
         let e = self.clone();
         std::thread::spawn(move || {
@@ -570,7 +867,42 @@ impl Engine {
             e.end(uid, state, why, vec![]);
         });
     }
-    pub fn pause(&self, uid: u64, on: bool) { if let Some(p) = self.transfers.lock().unwrap().iter().find(|t| t.uid == uid).and_then(|t| t.progress.as_ref()) { p.pause.store(on, SeqCst); } self.wake(); }
+    /// Тека для знімків екрана з буфера: файл потрібен лише до кінця надсилання.
+    pub fn shots(&self) -> PathBuf { self.dir.join("shots") }
+    fn drop_shots(&self, v: &[PathBuf]) {
+        let d = self.shots();
+        for p in v.iter().filter(|p| p.parent() == Some(&d)) {
+            let used = self.queue.lock().unwrap().iter().any(|q| matches!(&q.what, Payload::Files(f) if f.contains(p)));
+            if !used { let _ = std::fs::remove_file(p); }
+        }
+    }
+    /// «Пауза» й «Продовжити». Діє на обох боках: і коли надсилаємо, і коли отримуємо.
+    pub fn pause(self: &Arc<Self>, uid: u64, on: bool) {
+        let mut key = None;
+        if let Some(t) = self.transfers.lock().unwrap().iter_mut().find(|t| t.uid == uid && t.can_pause()) {
+            match &t.progress {
+                Some(p) => p.pause.store(on, SeqCst),
+                None => if t.hold.replace(on) != Some(on) { key = Some(t.key); t.state = if on { State::Paused } else { State::Broken }; t.speed = 0.0; t.why.clear(); }
+            }
+        }
+        if let Some(k) = key {
+            if let Some(r) = &self.net.lock().unwrap().recv { r.pause(k, on); }
+            // Відправник за цей час міг зникнути: чекаємо на нього стільки ж, як після обриву.
+            if !on { Self::linger(Arc::downgrade(self), uid, k); }
+        }
+        self.wake();
+    }
+    /// Обірвана отримана передача чекає на відправника пів години.
+    fn linger(w: std::sync::Weak<Self>, u: u64, key: [u8; 32]) {
+        std::thread::spawn(move || {
+            for _ in 0..1900 {
+                std::thread::sleep(Duration::from_secs(1));
+                let Some(e) = w.upgrade() else { return };
+                if !e.transfers.lock().unwrap().iter().any(|t| t.uid == u && t.state == State::Broken) { return; }
+            }
+            if let Some(e) = w.upgrade() { if e.find(key) == Some(u) { e.end(u, State::Failed, "зв'язок обірвався".into(), vec![]); } }
+        });
+    }
     pub fn cancel(&self, uid: u64) {
         let (p, key) = { let g = self.transfers.lock().unwrap(); let Some(t) = g.iter().find(|t| t.uid == uid) else { return }; (t.progress.clone(), t.key) };
         match p {
@@ -583,9 +915,11 @@ impl Engine {
         }
     }
     fn end(&self, uid: u64, state: State, why: String, paths: Vec<PathBuf>) {
+        let sent;
         let rec = {
             let mut g = self.transfers.lock().unwrap();
             let Some(t) = g.iter_mut().find(|t| t.uid == uid && t.ended.is_none()) else { return };
+            sent = t.again.clone();
             t.pull();
             t.state = state;
             t.why = why.clone();
@@ -600,6 +934,11 @@ impl Engine {
             _ => None,
         };
         if rec.out { self.unqueue(uid); }
+        if let (State::Done, Some(id), false) = (state, DeviceId::parse(&rec.id), rec.what.starts_with('\u{2}')) {
+            // Файли теж частина розмови.
+            if self.is_trusted(id) { self.note(id, Msg { file: Some(if rec.out { sent.clone() } else { rec.paths.clone() }), ..Msg::new(fresh_id(), rec.out, rec.what.clone(), true) }); }
+            if rec.out { self.drop_shots(&sent); }
+        }
         self.log(rec);
         if let Some(ev) = ev { self.events.lock().unwrap().push(ev); }
         self.wake();
@@ -616,6 +955,150 @@ impl Engine {
     pub fn again(self: &Arc<Self>, r: &Record) -> Vec<u64> {
         let Some(id) = DeviceId::parse(&r.id) else { return vec![] };
         if !r.again.is_empty() { self.send(&[id], Payload::Files(r.again.clone())) } else if let (Some(t), true) = (&r.text, r.out) { self.send(&[id], Payload::Text(t.clone())) } else { vec![] }
+    }
+
+    // ---- чат
+    pub fn chat(&self, id: DeviceId) -> Vec<Msg> { self.chats.lock().unwrap().get(&id.to_string()).map(|v| v.iter().filter(|m| !m.hid).cloned().collect()).unwrap_or_default() }
+    fn save_chats(&self, c: &HashMap<String, Vec<Msg>>) { keep(&self.dir.join("chat.json"), c); }
+    fn note(&self, id: DeviceId, m: Msg) { let mut c = self.chats.lock().unwrap(); let v = c.entry(id.to_string()).or_default(); v.push(m); let n = v.len().saturating_sub(500); v.drain(..n); self.save_chats(&c); }
+    /// Написати довіреному. Вимкненому дійде, коли ввімкнеться.
+    pub fn say(self: &Arc<Self>, id: DeviceId, text: &str) -> bool { self.say_to(id, text, None) }
+    /// re: на яке повідомлення відповідаємо.
+    pub fn say_to(self: &Arc<Self>, id: DeviceId, text: &str, re: Option<String>) -> bool {
+        let t: String = text.trim().chars().take(10_000).collect();
+        if t.is_empty() || !self.is_trusted(id) { return false; }
+        self.note(id, Msg { re, ..Msg::new(fresh_id(), true, t, false) });
+        self.nudge(id);
+        true
+    }
+    /// Не чекати наступної спроби: є нове для цього пристрою.
+    fn nudge(self: &Arc<Self>, id: DeviceId) { { let mut g = self.talks.lock().unwrap(); if g.get(&id).is_some_and(Option::is_some) { g.remove(&id); } } self.talk(); }
+    /// Чи вміє той пристрій виправлення, видалення й відповіді.
+    pub fn amends(&self, id: DeviceId) -> bool { self.known(id).is_some_and(|k| k.feats & guard::AMEND != 0) }
+    /// Виправити власне повідомлення. На вимкненому пристрої зміниться, коли він з'явиться.
+    pub fn amend(self: &Arc<Self>, id: DeviceId, msg: &str, text: &str) -> bool {
+        let t: String = text.trim().chars().take(10_000).collect();
+        if t.is_empty() { return false; }
+        self.change(id, msg, |m| { if m.text != t { m.text = t; if m.ok || m.tried { m.edited = true; m.todo = true; } } })
+    }
+    /// Видалити власне повідомлення в обох. Те, що ще нікуди не йшло, просто зникає.
+    pub fn erase(self: &Arc<Self>, id: DeviceId, msg: &str) -> bool { self.change(id, msg, |m| { m.text.clear(); m.re = None; m.gone = true; m.edited = false; m.todo = true; }) }
+    fn change(self: &Arc<Self>, id: DeviceId, msg: &str, f: impl FnOnce(&mut Msg)) -> bool {
+        {
+            let mut c = self.chats.lock().unwrap();
+            let Some(v) = c.get_mut(&id.to_string()) else { return false };
+            let Some(m) = v.iter_mut().find(|m| m.id == msg && m.mine()) else { return false };
+            f(m);
+            if m.gone && !m.ok && !m.tried { v.retain(|m| m.id != msg); }
+            self.save_chats(&c);
+        }
+        self.wake();
+        self.nudge(id);
+        true
+    }
+    /// Прибрати одне повідомлення лише тут. Недоставлене вже не піде.
+    pub fn drop_msg(&self, id: DeviceId, msg: &str) {
+        let mut c = self.chats.lock().unwrap();
+        if let Some(v) = c.get_mut(&id.to_string()) { v.retain_mut(|m| if m.id != msg { true } else { m.hid = m.gone && m.todo; m.hid }); self.save_chats(&c); }
+    }
+    /// Прочитано все, що прийшло.
+    pub fn read(&self, id: DeviceId) {
+        let mut c = self.chats.lock().unwrap();
+        let Some(v) = c.get_mut(&id.to_string()).filter(|v| v.iter().any(|m| !m.out && !m.ok)) else { return };
+        for m in v.iter_mut().filter(|m| !m.out) { m.ok = true; }
+        self.save_chats(&c);
+    }
+    pub fn clear_chat(&self, id: DeviceId) {
+        let mut c = self.chats.lock().unwrap();
+        // Видалене в обох, що ще не дійшло, пам'ятаємо далі: інакше в іншого воно лишилося б назавжди.
+        if let Some(v) = c.get_mut(&id.to_string()) { v.retain_mut(|m| { m.hid = m.gone && m.todo; m.hid }); if v.is_empty() { c.remove(&id.to_string()); } self.save_chats(&c); }
+    }
+    /// Чат закрито. Якщо людина просила, листування зникає, крім того, що ще не дійшло.
+    pub fn close_chat(&self, id: DeviceId) {
+        let mut g = self.reading.lock().unwrap();
+        if *g == Some(id) { *g = None; }
+        drop(g);
+        if self.settings().vanish != 2 { return; }
+        let mut c = self.chats.lock().unwrap();
+        if let Some(v) = c.get_mut(&id.to_string()) { v.retain(|m| !m.ok || m.todo); self.save_chats(&c); }
+    }
+    fn prune(&self, old: impl Fn(&Msg) -> bool) { let mut c = self.chats.lock().unwrap(); if !c.values().flatten().any(&old) { return; } for v in c.values_mut() { v.retain(|m| !old(m)); } c.retain(|_, v| !v.is_empty()); self.save_chats(&c); }
+    /// Доставити те, що чекає. Для кожного пристрою один потік, щоб порядок не збився.
+    fn talk(self: &Arc<Self>) {
+        let want: Vec<_> = self.chats.lock().unwrap().iter().filter(|c| c.1.iter().any(Msg::waits)).filter_map(|c| DeviceId::parse(c.0)).collect();
+        if want.is_empty() { return; }
+        for d in self.devices().into_iter().filter(|d| d.online() && d.trusted && !d.localsend && want.contains(&d.id)) {
+            { let mut g = self.talks.lock().unwrap(); if g.get(&d.id).is_some_and(|t| t.is_none_or(|t| t > Instant::now())) { continue; } g.insert(d.id, None); }
+            let e = self.clone();
+            std::thread::spawn(move || {
+                let (mut wait, mut later) = (Some(Instant::now() + Duration::from_secs(8)), vec![]);
+                loop {
+                    let key = d.id.to_string();
+                    let m = {
+                        let mut c = e.chats.lock().unwrap();
+                        let Some(m) = c.get_mut(&key).and_then(|v| v.iter_mut().find(|m| m.waits() && !(m.ok && later.contains(&m.id)))) else { if later.is_empty() { wait = None; } break };
+                        let first = !m.tried && !m.ok;
+                        m.tried = true;
+                        let m = m.clone();
+                        if first { e.save_chats(&c); }
+                        m
+                    };
+                    if e.stop.load(SeqCst) || !e.is_trusted(d.id) { break; }
+                    // Стара версія на тому боці: зміна чекатиме, доки її оновлять, а решта повідомлень іде далі.
+                    if m.ok && !e.amends(d.id) { later.push(m.id); continue; }
+                    if !e.deliver(d.id, &m) { break; }
+                    let mut c = e.chats.lock().unwrap();
+                    if let Some(v) = c.get_mut(&key) {
+                        if let Some(x) = v.iter_mut().find(|x| x.id == m.id) {
+                            // Поки доставляли, людина могла змінити його ще раз: тоді несемо й це.
+                            x.todo = if m.ok { (x.gone, &x.text) != (m.gone, &m.text) } else { x.gone || x.text != m.text };
+                            x.ok = true;
+                        }
+                        v.retain(|x| !x.hid || x.todo);
+                    }
+                    e.save_chats(&c);
+                    drop(c);
+                    e.wake();
+                }
+                let mut g = e.talks.lock().unwrap();
+                match wait { Some(_) => { g.insert(d.id, wait); } None => { g.remove(&d.id); } }
+            });
+        }
+    }
+    fn deliver(&self, id: DeviceId, m: &Msg) -> bool {
+        let (Some(k), route) = (bytes(&m.id), self.route(id)) else { return false };
+        if m.ok { return send::word(&self.me, &route, id, k, if m.gone { wire::Act::Erase } else { wire::Act::Edit }, &m.text).unwrap_or(false); }
+        let re = m.re.as_deref().and_then(bytes);
+        if let (Some(re), true) = (re, self.amends(id)) { return send::word(&self.me, &route, id, k, wire::Act::Reply { re }, &m.text).unwrap_or(false); }
+        if self.known(id).is_some_and(|k| k.feats & guard::CHAT != 0) { return send::say(&self.me, &route, id, k, &m.text).unwrap_or(false); }
+        // Стара версія чату не знає: піде як звичайний текст.
+        let (p, s) = (Progress::default(), self.settings());
+        send::send(&self.me, &|| route.clone(), &Payload::Text(m.text.clone()), &SendOpts { my_name: &s.name, expect: Some(id), streams: 1, retries: 0, limit: &self.limit, ap: None, on_code: &|_, _, _| {} }, &p).is_ok()
+    }
+    /// Інший виправив чи видалив своє повідомлення. Чужих, тобто наших, він змінити не може.
+    fn altered(&self, id: DeviceId, msg: &str, text: Option<&str>) -> bool {
+        let mut c = self.chats.lock().unwrap();
+        // Уже прибрали в себе: змінювати нічого, і хай більше не питає.
+        let Some(m) = c.get_mut(&id.to_string()).and_then(|v| v.iter_mut().find(|m| !m.out && m.file.is_none() && !m.gone && m.id == msg)) else { return true };
+        match text.map(clean) {
+            Some(t) if t.trim().is_empty() => return true,
+            Some(t) => { m.text = t; m.edited = true; }
+            None => { m.text.clear(); m.re = None; m.gone = true; m.edited = false; m.ok = true; }
+        }
+        self.save_chats(&c);
+        drop(c);
+        self.wake();
+        true
+    }
+    fn heard(&self, id: DeviceId, msg: String, text: &str, re: Option<String>) -> bool {
+        if !self.settings().text { return false; }
+        let t = clean(text);
+        if t.trim().is_empty() || self.chat(id).iter().any(|m| m.id == msg) { return true; }
+        let open = *self.reading.lock().unwrap() == Some(id);
+        self.note(id, Msg { re, ..Msg::new(msg, false, t.clone(), open) });
+        if !open { self.events.lock().unwrap().push(Event::Chat { id, from: self.device(id).map(|d| d.name).unwrap_or_default(), text: t }); }
+        self.wake();
+        true
     }
 
     // ---- стан для вікна
@@ -651,13 +1134,15 @@ impl Engine {
         if live { self.wake(); }
     }
 }
+impl Known { /// Довіра є і ще діє.
+    fn good(&self, t: u64) -> bool { self.trusted && (self.until == 0 || self.until > t) } }
 impl Transfer {
     fn pull(&mut self) {
         let Some(p) = &self.progress else { return };
         self.total = p.total.load(SeqCst);
         self.done = p.done.load(SeqCst);
         if let Some(a) = *p.via.lock().unwrap() { self.via = Some(channel(&a)); }
-        if self.ended.is_none() { self.why = p.why.lock().unwrap().clone(); self.state = if p.pause.load(SeqCst) { State::Paused } else if p.waiting.load(SeqCst) { State::Broken } else if self.done > 0 { State::Active } else { State::Waiting }; }
+        if self.ended.is_none() { self.why = p.why.lock().unwrap().clone(); self.theirs = !p.pause.load(SeqCst) && p.held.load(SeqCst); self.state = if self.theirs || p.pause.load(SeqCst) { State::Paused } else if p.waiting.load(SeqCst) { State::Broken } else if self.done > 0 { State::Active } else { State::Waiting }; }
     }
 }
 /// Назва й кількість файлів розділені \u{1}, щоб вікно саме підставило слово потрібною мовою.
@@ -689,8 +1174,13 @@ impl Handler for Hook {
         if o.clip && !s.clip { return no("спільний буфер обміну вимкнено"); }
         if o.text.is_some() && !o.clip && !s.text { return no("текст вимкнено в налаштуваннях"); }
         if o.text.is_none() && !s.files { return no("файли вимкнено в налаштуваннях"); }
-        if !trusted && s.only_trusted { return no("приймає лише від довірених"); }
+        if !trusted && (s.only_trusted || s.safe) { return no("приймає лише від довірених"); }
         if !trusted && s.dnd { return no("увімкнено «Не турбувати»"); }
+        // Від довіреного текст іде в чат, а не в буфер обміну.
+        if let (Some(t), true, false) = (&o.text, trusted, o.clip) {
+            e.heard(o.from, fresh_id(), t, None);
+            return Choice::Accept { dest: s.dest.clone(), dup: s.dup, mark: false, skip: HashSet::new() };
+        }
         let folder = |base: PathBuf| if s.per_device { base.join(names::safe(&o.name.replace(['/', '\\'], "_")).unwrap_or_else(|| o.from.to_string()[..8].into())) } else { base };
         if trusted { let n = o.name.clone(); e.edit(o.from, &n, |k| k.name = n.clone()); }
         let yes = |dest: Option<PathBuf>, dup: Option<Dup>, skip: HashSet<u32>| {
@@ -730,7 +1220,7 @@ impl Handler for Hook {
                 Choice::Reject(if missed { "ніхто не відповів на запит".into() } else { String::new() })
             }
             Reply::Yes { trust, dest, dup, skip } => {
-                if trust && !o.localsend { e.trust(o.from, &o.name); }
+                if trust && !o.localsend { e.trust(o.from, &o.name); e.edit(o.from, "", |k| k.ask = false); }
                 yes(dest, dup, skip)
             }
         }
@@ -740,13 +1230,13 @@ impl Handler for Hook {
         // Продовження після обриву, яке ще видно на екрані.
         if let Some(u) = e.find(key) { if let Some(t) = e.transfers.lock().unwrap().iter_mut().find(|t| t.uid == u) { t.fresh = true; } return; }
         let uid = e.uid.fetch_add(1, SeqCst);
-        e.transfers.lock().unwrap().push(Transfer { uid, out: false, text: None, have: 0, fresh: true, what: title(&o.files), id: o.from, name: o.name.clone(), code: String::new(), state: State::Active, why: String::new(), via: Some(via(&o.addr)), total: o.bytes, done: 0, speed: 0.0, paths: vec![], ended: None, again: vec![], key, progress: None, mark: (Instant::now(), 0) });
+        e.transfers.lock().unwrap().push(Transfer { uid, out: false, text: None, have: 0, fresh: true, hold: (!o.localsend).then_some(false), begun: Instant::now(), theirs: false, what: title(&o.files), id: o.from, name: o.name.clone(), code: String::new(), state: State::Active, why: String::new(), via: Some(via(&o.addr)), total: o.bytes, done: 0, speed: 0.0, paths: vec![], ended: None, again: vec![], key, progress: None, mark: (Instant::now(), 0) });
         e.wake();
     }
     fn progress(&self, key: [u8; 32], done: u64) {
         let Some(e) = self.0.upgrade() else { return };
         let mut g = e.transfers.lock().unwrap();
-        if let Some(t) = g.iter_mut().find(|t| t.key == key && !t.out && t.ended.is_none()) { t.done = t.done.max(done); t.state = State::Active; t.why.clear(); if t.fresh { t.fresh = false; t.speed = 0.0; t.mark = (Instant::now(), t.done); } }
+        if let Some(t) = g.iter_mut().find(|t| t.key == key && !t.out && t.ended.is_none()) { t.done = t.done.max(done); if t.hold == Some(true) { return; } t.state = State::Active; t.theirs = false; t.why.clear(); if t.fresh { t.fresh = false; t.speed = 0.0; t.mark = (Instant::now(), t.done); } }
     }
     fn finished(&self, key: [u8; 32], paths: &[PathBuf]) {
         let Some(e) = self.0.upgrade() else { return };
@@ -757,19 +1247,11 @@ impl Handler for Hook {
         let Some(u) = e.find(key) else { return };
         // Обрив ще не кінець: відправник пробує сам. Решта помилок остаточна.
         if why == "пауза" {
-            if let Some(t) = e.transfers.lock().unwrap().iter_mut().find(|t| t.uid == u) { t.state = State::Paused; t.speed = 0.0; }
+            if let Some(t) = e.transfers.lock().unwrap().iter_mut().find(|t| t.uid == u) { t.state = State::Paused; t.speed = 0.0; t.theirs = t.hold != Some(true); }
             e.wake();
         } else if why == "зв'язок обірвався" || why == recv::FULL || why == recv::NO_DISK {
             if let Some(t) = e.transfers.lock().unwrap().iter_mut().find(|t| t.uid == u) { t.state = State::Broken; t.speed = 0.0; if why != "зв'язок обірвався" { t.why = why.into(); } }
-            let (w, k) = (self.0.clone(), key);
-            std::thread::spawn(move || {
-                for _ in 0..1900 {
-                    std::thread::sleep(Duration::from_secs(1));
-                    let Some(e) = w.upgrade() else { return };
-                    if !e.transfers.lock().unwrap().iter().any(|t| t.uid == u && t.state == State::Broken) { return; }
-                }
-                if let Some(e) = w.upgrade() { if e.find(k) == Some(u) { e.end(u, State::Failed, "зв'язок обірвався".into(), vec![]); } }
-            });
+            Engine::linger(self.0.clone(), u, key);
         } else if why == "скасовано" || why == "відправник скасував" { e.end(u, State::Cancelled, String::new(), vec![]); }
         else { e.end(u, State::Failed, why.into(), vec![]); }
     }
@@ -781,26 +1263,62 @@ impl Handler for Hook {
         let s = e.see();
         match via(a) { Channel::Vpn => s.vpn == 0, Channel::Bluetooth => s.near == 0 || e.os().bt_mac() == 0, Channel::Hotspot | Channel::Direct => true, _ => s.lan < 2 }
     }
+    fn locked(&self) -> bool { self.0.upgrade().is_some_and(|e| e.see().quiet) }
+    fn knocked(&self, f: &[u8; guard::LEN]) -> Option<recv::Caller> {
+        let e = self.0.upgrade()?;
+        let t = now();
+        let mut keys: Vec<_> = e.known.lock().unwrap().iter().filter(|k| k.good(t)).filter_map(|k| Some((recv::Caller::Friend(DeviceId::parse(&k.id)?), [k.secret, k.old]))).flat_map(|k| k.1.into_iter().flatten().map(move |x| (k.0, x))).collect();
+        if e.open_left() > 0 { let w = e.invite.lock().unwrap(); if !w.is_empty() { keys.push((recv::Caller::Guest, guard::word(&w))); } }
+        e.door.open(f, &e.me.id, &keys)
+    }
+    fn said(&self, id: DeviceId, msg: [u8; 16], text: &str) -> bool { self.0.upgrade().is_some_and(|e| e.heard(id, hex(&msg), text, None)) }
+    fn word(&self, id: DeviceId, msg: [u8; 16], act: wire::Act, text: &str) -> bool {
+        let Some(e) = self.0.upgrade() else { return false };
+        match act { wire::Act::Reply { re } => e.heard(id, hex(&msg), text, Some(hex(&re))), wire::Act::Edit => e.altered(id, &hex(&msg), Some(text)), wire::Act::Erase => e.altered(id, &hex(&msg), None) }
+    }
+    fn app_ok(&self, id: DeviceId, app: &str) -> bool { self.0.upgrade().is_some_and(|e| e.app_ok(id, app)) }
+    fn app(&self, id: DeviceId, app: &str) -> Option<recv::AppCall> { let e = self.0.upgrade()?; let f = e.apps.lock().unwrap().clone()?; let k = e.known(id)?; f(id, if k.alias.is_empty() { &k.name } else { &k.alias }, app) }
     fn hidden(&self, id: DeviceId) -> bool { self.0.upgrade().is_some_and(|e| e.see().hide && !e.is_trusted(id)) }
     fn pair(&self, id: DeviceId, name: &str, code: &str, a: &SocketAddr, alive: &dyn Fn() -> bool) -> bool {
         let Some(e) = self.0.upgrade() else { return false };
         // Незнайомець не має діставати вікнами, коли людина просила не турбувати.
         if !self.allowed(id, a) || e.settings().dnd || e.pest(a.ip()) { return false; }
-        let Some(uid) = e.begin_meeting(id, name, Pair::Code(code.into())) else { return false };
+        let Some(uid) = e.begin_meeting(id, name, Pair::Code(code.into()), false) else { return false };
         let ok = e.ask_meeting(uid, alive);
         if !ok && alive() { e.refuse(a.ip()); }
-        if ok { e.meet(uid, Pair::Waiting); } else if e.meeting().is_some_and(|m| m.uid == uid) { e.meet(uid, Pair::Failed("на іншому ПК не підтвердили код".into())); }
+        if ok { e.meet(uid, Pair::Waiting); } else if e.meeting().is_some_and(|m| m.uid == uid) { e.meet(uid, Pair::Failed("на іншому пристрої не підтвердили код".into())); }
         ok
     }
-    fn paired(&self, id: DeviceId, name: &str, both: bool) {
+    fn paired(&self, id: DeviceId, name: &str, both: bool, key: [u8; 32], feats: u32) {
         let Some(e) = self.0.upgrade() else { return };
-        if both { e.trust(id, name); }
-        if let Some(m) = e.meeting().filter(|m| m.id == id) { e.meet(m.uid, if both { Pair::Done } else { Pair::Failed("на іншому ПК не підтвердили код".into()) }); }
+        if both { e.befriend(id, name, key, feats); }
+        if let Some(m) = e.meeting().filter(|m| m.id == id) { e.meet(m.uid, if both { Pair::Done } else { Pair::Failed("на іншому пристрої не підтвердили код".into()) }); }
     }
-    fn card(&self, id: DeviceId, c: &wire::Card) -> wire::Card {
+    fn touched(&self, id: DeviceId, name: &str, word: &str, key: [u8; 32], feats: u32) -> bool {
+        let Some(e) = self.0.upgrade() else { return false };
+        // Слово діє один раз і лише поки людина тримає відкритим екран із кодом.
+        let mut g = e.invite.lock().unwrap();
+        if e.open_left() == 0 || g.is_empty() || *g != word { return false; }
+        if e.begin_meeting(id, name, Pair::Done, false).is_none() { return false; }
+        g.clear();
+        drop(g);
+        e.befriend(id, name, key, feats);
+        true
+    }
+    fn card(&self, id: DeviceId, c: &wire::Card, fresh: [u8; 32]) -> wire::Card {
         let Some(e) = self.0.upgrade() else { return Default::default() };
-        let mine = e.card();
+        let mut mine = e.card();
         e.learn(id, c, mix(&c.half, &mine.half));
+        if c.feats & guard::KNOCK != 0 {
+            e.edit(id, "", |k| {
+                k.feats = c.feats;
+                let same = |x: &Option<[u8; 32]>| x.as_ref().is_some_and(|x| guard::print(x) == c.keep);
+                // Ключ у нас однаковий: лишаємо. Інакше беремо свіжий, але пам'ятаємо той, який має інший: наша відповідь може не дійти.
+                if !same(&k.secret) { if !same(&k.old) { k.old = k.secret; } k.secret = Some(fresh); }
+                mine.keep = guard::print(&k.secret.unwrap());
+            });
+            e.visibility();
+        }
         mine
     }
 }

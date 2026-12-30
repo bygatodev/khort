@@ -9,7 +9,7 @@
 - Reading or changing files on the way: TLS 1.3, both sides prove their keys, every file is checked with BLAKE3
 - Someone in the middle at the first meeting, if both people compare the six-digit code
 - Files written outside the chosen folder, dangerous names, more data than was agreed
-- A fake update: the installer is checked against an Ed25519 signature, older versions are refused
+- A fake update: every downloaded file is checked against an Ed25519 signature, older versions are refused
 - Annoying strangers: repeated requests are ignored after three refusals
 
 ## What it does not protect against

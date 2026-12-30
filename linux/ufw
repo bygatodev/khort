@@ -1,0 +1,4 @@
+[khort]
+title=khort
+description=Send files between your devices
+ports=53318/tcp|53318/udp|53319/tcp

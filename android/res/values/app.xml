@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="name">khort</string>
+    <string name="work">Робота у фоні</string>
+    <string name="news">Запити й отримані файли</string>
+    <string name="on">khort увімкнено</string>
+    <string name="on_text">Довірені пристрої можуть надсилати вам файли</string>
+    <string name="policy">Лише захищений режим</string>
+    <string name="policy_text">Пристрій бачать і надсилають йому файли лише довірені</string>
+    <string name="aim">Наведіть на код, який показує інший пристрій</string>
+    <color name="bg">#17181A</color>
+    <style name="App" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/bg</item>
+    </style>
+</resources>

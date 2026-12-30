@@ -1,0 +1,11 @@
+[package]
+name = "khort-bridge"
+version = "1.0.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["gato"]
+description = "Місцева труба між Хортом і програмами, яким він дає канал до довірених ПК"
+publish = false
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

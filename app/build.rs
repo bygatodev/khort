@@ -1,4 +1,10 @@
 fn main() {
+    println!("cargo::rustc-check-cfg=cfg(mobile)");
+    if std::env::var("CARGO_FEATURE_MOBILE").is_ok() || std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android") { println!("cargo::rustc-cfg=mobile"); }
+    // Звичайний комп'ютер не з Windows: Linux або macOS.
+    println!("cargo::rustc-check-cfg=cfg(desk)");
+    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if (os == "linux" || os == "macos") && std::env::var("CARGO_FEATURE_MOBILE").is_err() { println!("cargo::rustc-cfg=desk"); }
     println!("cargo:rerun-if-changed=../assets/icon.ico");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut r = winresource::WindowsResource::new();

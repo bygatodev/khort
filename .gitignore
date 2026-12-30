@@ -4,3 +4,4 @@ out/
 *.key
 *.pfx
 khort-data/
+target-m/

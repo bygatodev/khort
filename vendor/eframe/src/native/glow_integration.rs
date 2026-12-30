@@ -439,23 +439,9 @@ impl WinitApp for GlowWinitApp<'_> {
         _: winit::event::DeviceId,
         event: winit::event::DeviceEvent,
     ) -> crate::Result<EventResult> {
-        if let winit::event::DeviceEvent::MouseMotion { delta } = event
-            && let Some(running) = &mut self.running
-        {
-            let mut glutin = running.glutin.borrow_mut();
-            if let Some(viewport) = glutin
-                .focused_viewport
-                .and_then(|viewport| glutin.viewports.get_mut(&viewport))
-            {
-                if let Some(egui_winit) = viewport.egui_winit.as_mut() {
-                    egui_winit.on_mouse_motion(delta);
-                }
-
-                if let Some(window) = viewport.window.as_ref() {
-                    return Ok(EventResult::RepaintNext(window.id()));
-                }
-            }
-        }
+        // khort: raw motion comes from anywhere on any screen. Passed to egui it made every frame ask for the next one, about
+        // a whole core while the mouse moved elsewhere. Motion over the window arrives as `CursorMoved`.
+        let _ = event;
 
         Ok(EventResult::Wait)
     }

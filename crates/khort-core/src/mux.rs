@@ -74,17 +74,19 @@ pub fn serve(r: impl Read, w: impl Write + Send + 'static, to: SocketAddr) -> io
 }
 /// Бік, що підключається: повертає місцеву адресу, за якою відповідає віддалений khort.
 /// close рве канал, коли 15 с ніхто ним не користується: інакше радіо працювало б без кінця.
-pub fn dial(r: impl Read + Send + 'static, w: impl Write + Send + 'static, close: impl Fn() + Send + 'static) -> io::Result<(SocketAddr, Arc<AtomicBool>)> {
+pub fn dial(r: impl Read + Send + 'static, w: impl Write + Send + 'static, close: impl Fn() + Send + 'static) -> io::Result<(SocketAddr, Arc<AtomicBool>)> { link(r, w, 0, None, close) }
+/// Те саме, але через один канал з'єднання можуть відкривати обидва боки. base: 0 у того, хто дзвонив, 0x8000 у другого; to: куди вести чужі.
+pub fn link(r: impl Read + Send + 'static, w: impl Write + Send + 'static, base: u16, to: Option<SocketAddr>, close: impl Fn() + Send + 'static) -> io::Result<(SocketAddr, Arc<AtomicBool>)> {
     let l = TcpListener::bind((crate::discovery::BT_BRIDGE, 0))?;
     let at = l.local_addr()?;
     let conns: Conns = Default::default();
     let (out, rx) = mpsc::sync_channel(64);
     let (c, dead) = (conns.clone(), Arc::new(AtomicBool::new(false)));
-    let d = dead.clone();
+    let (d, out2) = (dead.clone(), out.clone());
     std::thread::spawn(move || {
         for (id, s) in l.incoming().enumerate() {
             if d.load(SeqCst) { break; }
-            if let Ok(s) = s { spawn(id as u16, s, out.clone(), &c); }
+            if let Ok(s) = s { spawn(base | (id as u16 & 0x7fff), s, out.clone(), &c); }
         }
     });
     let (c, end) = (conns.clone(), dead.clone());
@@ -99,7 +101,12 @@ pub fn dial(r: impl Read + Send + 'static, w: impl Write + Send + 'static, close
     });
     let gone = dead.clone();
     std::thread::spawn(move || {
-        let _ = pump(r, w, rx, conns, |_| false);
+        let (c, mut seen) = (conns.clone(), std::collections::HashSet::new());
+        let _ = pump(r, w, rx, conns, move |id| {
+            let Some(to) = to else { return false };
+            if id & 0x8000 == base || c.lock().unwrap().len() >= 32 || !seen.insert(id) { return false; }
+            TcpStream::connect(to).map(|s| spawn(id, s, out2.clone(), &c)).is_ok()
+        });
         gone.store(true, SeqCst);
         let _ = TcpStream::connect(at);
     });

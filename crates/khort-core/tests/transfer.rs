@@ -216,7 +216,7 @@ fn hostile_sender_cannot_break_out() {
         let n = random();
         put(&mut t, &First::Hello { version: VERSION, name: "зло\u{202e}\n".into(), commit: *blake3::hash(&n).as_bytes() }).unwrap();
         let _: HelloBack = get(&mut t).unwrap();
-        put(&mut t, &Offer { reveal: if honest { n } else { random() }, files, text: None, clip: false }).unwrap();
+        put(&mut t, &Offer { reveal: if honest { n } else { random() }, files, text: None, clip: false, hold: false }).unwrap();
         let a = get::<Answer>(&mut t).ok();
         (t, a)
     };

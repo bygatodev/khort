@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="name">khort</string>
+    <string name="work">Working in the background</string>
+    <string name="news">Requests and received files</string>
+    <string name="on">khort is on</string>
+    <string name="on_text">Trusted devices can send you files</string>
+    <string name="policy">Protected mode only</string>
+    <string name="policy_text">Only trusted devices can see this one and send to it</string>
+    <string name="aim">Point at the code shown on the other device</string>
+</resources>

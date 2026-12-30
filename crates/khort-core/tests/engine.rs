@@ -73,7 +73,11 @@ fn settings_are_enforced() {
     b.e.set(Settings { clip: true, per_device: true, dup: Dup::Replace, dnd: true, only_trusted: true, ..base });
     for p in &all { let u = a.e.send(&[b.e.me.id], p.clone())[0]; wait("довірений", || state(&a, u) == State::Done); }
     assert!(b.dest.join("А").join("x").exists());
-    assert_eq!(b.e.events().iter().filter(|e| matches!(e, Event::Text { copy: true, .. })).count(), 2);
+    assert_eq!(b.e.events().iter().filter(|e| matches!(e, Event::Text { copy: true, .. })).count(), 1);
+    let talk = b.e.chat(a.e.me.id);
+    assert_eq!(talk.iter().filter(|m| m.file.is_none()).map(|m| m.text.as_str()).collect::<Vec<_>>(), ["т"], "текст від довіреного йде в чат");
+    // Отриманий файл теж видно в розмові, і він не чекає на прочитання.
+    assert!(talk.iter().any(|m| m.text == "x" && m.ok && m.file.as_ref().is_some_and(|f| f.len() == 1)));
 }
 #[test]
 fn queue_waits_for_device_and_survives_restart() {
@@ -297,6 +301,8 @@ fn hidden_from_strangers_but_not_from_friends() {
     b.e.edit(a.e.me.id, "А", |k| k.trusted = true);
     a.e.edit(b.e.me.id, "Б", |k| k.trusted = true);
     a.e.set(Settings { see_lan: 1, ..a.e.settings() });
+    // Сказане до цього ще може бути в дорозі.
+    std::thread::sleep(Duration::from_millis(1100));
     c.e.refresh();
     b.e.refresh();
     wait("друг бачить", || b.e.device(a.e.me.id).is_some_and(|d| d.online()));
@@ -352,4 +358,464 @@ fn stranger_is_ignored_after_three_refusals() {
     let u = a.e.send(&[b.e.me.id], Payload::Text("гей".into()))[0];
     wait("відмова без вікна", || state(&a, u) == State::Rejected);
     assert!(uid(&b).is_none());
+}
+/// QR-код: додає саме той пристрій, чий код показано, і відмовляє чужому.
+#[test]
+fn link_from_a_code_adds_exactly_that_device() {
+    let _g = one();
+    let (a, b) = (start("А"), start("Б"));
+    let port = b.e.link().rsplit(':').next().unwrap().to_string();
+    let link = format!("khort://add?i={}&a=127.0.0.1:{port}", b.e.me.id);
+    assert_eq!(a.e.add_link(&link).unwrap(), (b.e.me.id, false));
+    assert!(a.e.device(b.e.me.id).unwrap().online());
+    let other = format!("khort://add?i={}&a=127.0.0.1:{port}", "ab".repeat(32));
+    assert!(a.e.add_link(&other).is_err());
+    assert!(a.e.add_link(&a.e.link()).is_err() && a.e.add_link("https://example.com").is_err());
+}
+/// Код з екрана чи NFC: одразу довіряють обидва, але лише раз і лише поки екран відкрито.
+#[test]
+fn touch_makes_friends_once_and_only_while_open() {
+    let _g = one();
+    let (a, b, c) = (start("А"), start("Б"), start("В"));
+    let link = |k: &K| { let l = k.e.link(); let port = l.rsplit(':').next().unwrap().to_string(); format!("{}a=127.0.0.1:{port}", &l[..l.find("a=").unwrap()]) };
+    let old = link(&b);
+    assert_eq!(a.e.add_link(&old).unwrap(), (b.e.me.id, false), "екран закрито");
+    assert!(!b.e.trusted_ids().contains(&a.e.me.id));
+    b.e.open_for(Duration::from_secs(60));
+    assert_eq!(a.e.add_link(&old).unwrap(), (b.e.me.id, true));
+    assert!(a.e.trusted_ids().contains(&b.e.me.id) && b.e.trusted_ids().contains(&a.e.me.id));
+    assert_eq!(a.e.device(b.e.me.id).unwrap().name, "Б");
+    assert_eq!((a.e.meeting().unwrap().state, b.e.meeting().unwrap().state), (Pair::Done, Pair::Done));
+    assert_eq!(c.e.add_link(&old).unwrap(), (b.e.me.id, false), "слово вже використано");
+    assert!(link(&b) != old && !b.e.trusted_ids().contains(&c.e.me.id));
+}
+/// Обидва натиснули одне на одного тієї ж миті.
+#[test]
+fn both_start_at_once_and_still_meet() {
+    let _g = one();
+    let (a, b) = (start("А"), start("Б"));
+    see(&a, &b);
+    see(&b, &a);
+    let code = |k: &K| match k.e.meeting().map(|m| m.state) { Some(Pair::Code(c)) => Some(c), _ => None };
+    for _ in 0..2 {
+        a.e.pair(b.e.me.id);
+        b.e.pair(a.e.me.id);
+        std::thread::sleep(Duration::from_millis(700));
+        wait("той самий код", || code(&a).is_some() && code(&a) == code(&b));
+        for k in [&a, &b] { k.e.meeting_answer(false); }
+        std::thread::sleep(Duration::from_millis(400));
+        for k in [&a, &b] { k.e.meeting_answer(false); }
+    }
+    a.e.pair(b.e.me.id);
+    b.e.pair(a.e.me.id);
+    std::thread::sleep(Duration::from_millis(700));
+    for k in [&a, &b] { k.e.meeting_answer(true); }
+    wait("знайомі", || a.e.trusted_ids().contains(&b.e.me.id) && b.e.trusted_ids().contains(&a.e.me.id));
+}
+/// Порт зайнятий іншою програмою, а потім звільнився.
+#[test]
+fn busy_port_heals_by_itself() {
+    let _g = one();
+    let l = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let p = l.local_addr().unwrap().port();
+    let e = Engine::start_on(&tmp(), "А", tmp(), Box::new(NoPlatform), p, 0).unwrap();
+    assert!(e.trouble.lock().unwrap().is_some());
+    drop(l);
+    let t = Instant::now();
+    while e.trouble.lock().unwrap().is_some() { assert!(t.elapsed() < Duration::from_secs(25)); std::thread::sleep(Duration::from_millis(100)); }
+    assert!(std::net::TcpStream::connect(("127.0.0.1", p)).is_ok());
+    e.shutdown();
+}
+#[test]
+fn forgotten_device_gets_nothing_from_the_queue() {
+    let _g = one();
+    let a = start("А");
+    let id = DeviceId([7; 32]);
+    a.e.edit(id, "Зниклий", |k| k.trusted = true);
+    a.e.send(&[id], Payload::Text("т".into()));
+    assert_eq!(a.e.queued().len(), 1);
+    a.e.forget(id);
+    assert!(a.e.queued().is_empty());
+}
+
+// ---- захищений режим і чат
+fn safe(k: &K) { k.e.set(Settings { safe: true, ..k.e.settings() }); }
+fn befriend(a: &K, b: &K) {
+    b.e.open_for(Duration::from_secs(60));
+    let l = b.e.link();
+    let port = l.rsplit(':').next().unwrap().to_string();
+    assert!(a.e.add_link(&format!("{}a=127.0.0.1:{port}", &l[..l.find("a=").unwrap()])).unwrap().1);
+    for k in [a, b] { k.e.meeting_answer(true); }
+    b.e.open_for(Duration::ZERO);
+}
+fn auto(a: &K, b: &K) { a.e.edit(b.e.me.id, "", |k| k.ask = false); }
+/// Що побачить сторонній, який просто під'єднався й почав TLS.
+fn answers(k: &K, first: &[u8]) -> usize {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", k.e.port())).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    s.write_all(first).unwrap();
+    s.read(&mut [0; 64]).unwrap_or(0)
+}
+#[test]
+fn protected_mode_hides_from_strangers_but_not_from_friends() {
+    let _g = one();
+    let (a, b, c) = (start("А"), start("Б"), start("Чужий"));
+    befriend(&a, &b);
+    assert!(b.e.known(a.e.me.id).unwrap().ask, "новий довірений спершу питає");
+    auto(&b, &a);
+    safe(&b);
+    std::thread::sleep(Duration::from_millis(300));
+    a.e.refresh();
+    c.e.refresh();
+    see(&a, &b);
+    c.e.search();
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(c.e.device(b.e.me.id).is_none(), "чужий не бачить");
+    assert_eq!(answers(&b, &[0x16, 3, 1, 0, 5, 1, 0, 0, 1, 0]), 0);
+    assert_eq!(answers(&b, &[7; 56]), 0, "і на вигаданий стукіт мовчок");
+    assert!(c.e.add_ip(&format!("127.0.0.1:{}", b.e.port())).is_err());
+    let f = tmp().join("x.bin");
+    fs::write(&f, vec![5; 9_000_000]).unwrap();
+    let u = a.e.send(&[b.e.me.id], Payload::Files(vec![f]))[0];
+    wait("довірений надсилає", || state(&a, u) == State::Done);
+    assert_eq!(fs::read(b.dest.join("x.bin")).unwrap().len(), 9_000_000);
+    // Маячок: видно всім, але надсилати й далі можуть лише довірені.
+    b.e.open_for(Duration::from_secs(5));
+    see(&c, &b);
+    let u = c.e.send(&[b.e.me.id], Payload::Text("гей".into()))[0];
+    wait("чужому відмовлено", || state(&c, u) == State::Rejected);
+    wait("маячок згас", || !b.e.beacon());
+    std::thread::sleep(Duration::from_millis(1100));
+    c.e.refresh();
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(c.e.device(b.e.me.id).is_none_or(|d| !d.online()), "після маячка знову не видно");
+    assert_eq!(answers(&b, &[0x16, 3, 1, 0, 5, 1, 0, 0, 1, 0]), 0);
+}
+#[test]
+fn both_protected_meet_by_code_only() {
+    let _g = one();
+    let (a, b, c) = (start("А"), start("Б"), start("Чужий"));
+    safe(&a);
+    safe(&b);
+    b.e.open_code(Duration::from_secs(60));
+    assert!(!b.e.beacon());
+    let l = b.e.link();
+    let l = format!("{}a=127.0.0.1:{}", &l[..l.find("a=").unwrap()], b.e.port());
+    // Хто знає адресу, але не бачив коду, нічого не доб'ється.
+    let word = l.split("k=").nth(1).unwrap().split('&').next().unwrap();
+    assert!(c.e.add_link(&l.replace(word, &"0".repeat(32))).is_err());
+    assert_eq!(a.e.add_link(&l).unwrap(), (b.e.me.id, true));
+    assert_eq!(b.e.open_left(), 0, "познайомились: код згорів і екран закрито");
+    assert!(c.e.add_link(&l).is_err());
+    a.e.refresh();
+    b.e.refresh();
+    see(&a, &b);
+    see(&b, &a);
+    a.e.say(b.e.me.id, "чуєш?");
+    wait("чат", || b.e.chat(a.e.me.id).iter().any(|m| m.text == "чуєш?"));
+}
+#[test]
+fn pairing_by_digits_with_beacon_in_protected_mode() {
+    let _g = one();
+    let (a, b) = (start("А"), start("Б"));
+    safe(&a);
+    safe(&b);
+    b.e.open_for(Duration::from_secs(60));
+    a.e.refresh();
+    see(&a, &b);
+    a.e.term.store(1, Ordering::SeqCst);
+    assert!(a.e.pair(b.e.me.id));
+    let code = |k: &K| match k.e.meeting().map(|m| m.state) { Some(Pair::Code(c)) => Some(c), _ => None };
+    wait("код", || code(&a).is_some() && code(&a) == code(&b));
+    for k in [&a, &b] { k.e.meeting_answer(true); }
+    wait("знайомі", || a.e.trusted_ids().contains(&b.e.me.id) && b.e.trusted_ids().contains(&a.e.me.id));
+    assert_eq!(a.e.known(b.e.me.id).unwrap().secret, b.e.known(a.e.me.id).unwrap().secret);
+    assert!(!b.e.beacon(), "маячок згасає після знайомства");
+    let u = a.e.known(b.e.me.id).unwrap().until;
+    assert!(u > now() + 6 * 86400 && u <= now() + 7 * 86400 + 5);
+    // Строк минув: зникає зі списку, і повернутись сам не може.
+    a.e.edit(b.e.me.id, "", |k| k.until = now() - 1);
+    assert!(!a.e.trusted_ids().contains(&b.e.me.id));
+    wait("забутий", || a.e.known(b.e.me.id).is_none());
+    assert!(!b.e.speed_test(a.e.me.id).is_ok());
+}
+#[test]
+fn forgotten_loses_everything_at_once() {
+    let _g = one();
+    let (a, b) = (start("А"), start("Б"));
+    befriend(&a, &b);
+    auto(&b, &a);
+    safe(&b);
+    see(&a, &b);
+    a.e.set(Settings { limit: true, limit_mb: 10, ..a.e.settings() });
+    let f = tmp().join("великий");
+    fs::write(&f, vec![1; 80_000_000]).unwrap();
+    a.e.send(&[b.e.me.id], Payload::Files(vec![f]));
+    wait("пішло", || b.e.transfers().iter().any(|t| t.done > 0));
+    a.e.say(b.e.me.id, "таємне");
+    wait("чат", || !b.e.chat(a.e.me.id).is_empty());
+    let ids = b.e.air_tag();
+    assert_eq!(a.e.whose(&ids), Some(b.e.me.id));
+    b.e.forget(a.e.me.id);
+    assert!(b.e.chat(a.e.me.id).is_empty());
+    wait("передачу зупинено", || !b.e.busy());
+    assert!(!b.dest.join("великий").exists());
+    assert_eq!(a.e.whose(&b.e.air_tag()), None, "забутий більше не впізнає");
+    a.e.refresh();
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(a.e.device(b.e.me.id).is_none_or(|d| !d.online()));
+    assert!(a.e.speed_test(b.e.me.id).is_err());
+}
+#[test]
+fn different_keys_come_together_without_losing_touch() {
+    let _g = one();
+    let (a, b) = (start("А"), start("Б"));
+    befriend(&a, &b);
+    let same = || a.e.known(b.e.me.id).unwrap().secret == b.e.known(a.e.me.id).unwrap().secret;
+    assert!(same());
+    see(&a, &b);
+    see(&b, &a);
+    // Відповідь колись не дійшла: в одного новий ключ і старий поруч, в іншого лише старий.
+    b.e.edit(a.e.me.id, "", |k| { k.old = k.secret; k.secret = Some([9; 32]); });
+    assert!(!same());
+    let u = a.e.say(b.e.me.id, "зі старим ключем");
+    assert!(u);
+    wait("старий ключ ще відчиняє", || !b.e.chat(a.e.me.id).is_empty());
+    wait("ключі зійшлися", same);
+}
+#[test]
+fn chat_waits_for_the_other_and_keeps_order() {
+    let _g = one();
+    let (a, b) = (start("А"), start("Б"));
+    assert!(!a.e.say(b.e.me.id, "незнайомцю"), "чат лише з довіреними");
+    befriend(&a, &b);
+    b.e.set(Settings { text: false, ..b.e.settings() });
+    see(&a, &b);
+    for i in 0..30 { a.e.say(b.e.me.id, &format!("№{i}")); }
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(a.e.chat(b.e.me.id).iter().all(|m| !m.ok) && b.e.chat(a.e.me.id).is_empty(), "там чат вимкнено");
+    b.e.set(Settings { text: true, ..b.e.settings() });
+    wait("усе дійшло", || a.e.chat(b.e.me.id).iter().all(|m| m.ok));
+    assert_eq!(b.e.chat(a.e.me.id).iter().map(|m| m.text.clone()).collect::<Vec<_>>(), (0..30).map(|i| format!("№{i}")).collect::<Vec<_>>());
+    assert_eq!(b.e.device(a.e.me.id).unwrap().unread, 30);
+    assert!(b.e.events().iter().any(|e| matches!(e, Event::Chat { from, .. } if from == "А")));
+    assert!(!b.e.events().iter().any(|e| matches!(e, Event::Text { .. })), "у буфер не потрапляє");
+    b.e.read(a.e.me.id);
+    assert_eq!(b.e.device(a.e.me.id).unwrap().unread, 0);
+    // «До закриття чату»: зникає все доставлене.
+    a.e.set(Settings { vanish: 2, ..a.e.settings() });
+    a.e.close_chat(b.e.me.id);
+    assert!(a.e.chat(b.e.me.id).is_empty() && b.e.chat(a.e.me.id).len() == 30);
+    b.e.edit(a.e.me.id, "", |_| {});
+    assert!(b.dir.join("chat.json").exists());
+}
+#[test]
+fn company_rule_cannot_be_switched_off() {
+    let _g = one();
+    let a = start("А");
+    a.e.force(true);
+    a.e.set(Settings { safe: false, localsend: true, ..a.e.settings() });
+    assert!(a.e.settings().safe && a.e.see().quiet);
+}
+/// Довіреного в захищеному режимі знаходимо й за самою адресою (так само впізнаємо дзвінок через Bluetooth), а незнайомець відповіді не має.
+#[test]
+fn protected_friend_answers_by_address() {
+    let _g = one();
+    let (a, b, c) = (start("А"), start("Б"), start("В"));
+    befriend(&a, &b);
+    safe(&b);
+    let at = std::net::SocketAddr::from(([127, 0, 0, 1], b.e.port()));
+    assert_eq!(a.e.who(at), Some(b.e.me.id));
+    assert_eq!(c.e.who(at), None);
+}
+/// Перевірка зв'язку бачить обидва напрямки, а незнайомцю назад ніхто не дзвонить.
+#[test]
+fn check_sees_both_directions() {
+    let _g = one();
+    let (a, b, c) = (start("А"), start("Б"), start("В"));
+    befriend(&a, &b);
+    see(&a, &b);
+    let r = a.e.check(b.e.me.id);
+    assert!(r.seen && r.out && r.back == Some(true), "{r:?}");
+    see(&c, &b);
+    let r = c.e.check(b.e.me.id);
+    assert!(r.back.is_none(), "{r:?}");
+}
+/// Нове з папки йде саме, старе лишається.
+#[test]
+fn folder_sends_new_files_by_itself() {
+    let _g = one();
+    let (a, b) = (start("А"), start("Б"));
+    befriend(&a, &b);
+    see(&a, &b);
+    b.e.edit(a.e.me.id, "А", |k| k.ask = false);
+    let d = a.dir.join("camera");
+    fs::create_dir_all(&d).unwrap();
+    fs::write(d.join("old.jpg"), b"old").unwrap();
+    a.e.set(Settings { auto_dir: d.clone(), auto_to: b.e.me.id.to_string(), ..a.e.settings() });
+    std::thread::sleep(Duration::from_secs(6));
+    fs::write(d.join("new.jpg"), b"new").unwrap();
+    wait("дійшло", || b.e.settings().dest.join("new.jpg").exists());
+    assert!(!b.e.settings().dest.join("old.jpg").exists());
+}
+/// Не надісланий знімок екрана зникає з диска після перезапуску.
+#[test]
+fn unsent_screenshots_do_not_stay() {
+    let d = std::env::temp_dir().join(format!("khort-shots-{}", std::process::id()));
+    std::fs::create_dir_all(d.join("shots")).unwrap();
+    std::fs::write(d.join("shots/Screenshot.png"), b"x").unwrap();
+    struct No;
+    impl khort_core::engine::Platform for No {}
+    let e = Engine::start_on(&d, "А", d.join("in"), Box::new(No), 0, 0).unwrap();
+    assert!(!d.join("shots/Screenshot.png").exists());
+    e.shutdown();
+    let _ = std::fs::remove_dir_all(&d);
+}
+#[test]
+fn app_channel_needs_both_and_dies_at_once() {
+    let _g = one();
+    let (a, b) = (start("А"), start("Б")); see(&a, &b); see(&b, &a);
+    let (ia, ib) = (a.e.me.id, b.e.me.id);
+    b.e.on_app(Arc::new(|from, _, app| (app == "potik").then(|| { let f = from.to_string(); Box::new(move |q: &[u8]| { let mut v = f.clone().into_bytes(); v.extend(q); Ok(v) }) as khort_core::recv::AppCall })));
+    let trust = |x: &K, id, app: bool| { x.e.edit(id, "п", |k| k.trusted = true); x.e.allow_app(id, "п", "potik", app); };
+    let no = |w: &str| { let e = a.e.app_open(ib, "potik").err().unwrap_or_default(); assert!(e.contains(w), "{e}"); };
+    no("ще не дозволено"); trust(&a, ib, true); no("не дозволили"); trust(&b, ia, false); no("не дозволили"); trust(&b, ia, true);
+    let mut c = a.e.app_open(ib, "potik").unwrap(); assert_eq!(c(b"!").unwrap(), format!("{ia}!").into_bytes());
+    assert_eq!(c(&vec![1; 5 << 20]).unwrap().len(), (5 << 20) + ia.to_string().len());
+    assert!(a.e.app_open(ib, "інша").is_err()); a.e.allow_app(ib, "п", "інша", true); b.e.allow_app(ia, "п", "інша", true); assert!(a.e.app_open(ib, "інша").err().unwrap().contains("не працює"));
+    // Заборона рве вже відкритий канал. Дозвіл назад його не воскрешає.
+    b.e.allow_app(ia, "п", "potik", false); assert!(c(b"!").is_err()); b.e.allow_app(ia, "п", "potik", true); assert!(c(b"!").is_err());
+    let mut c = a.e.app_open(ib, "potik").unwrap(); assert!(c(b"1").is_ok()); b.e.forget(ia); assert!(c(b"!").is_err());
+}
+#[test]
+fn messages_can_be_answered_corrected_and_erased_on_both() {
+    let _g = one();
+    let (a, b) = (start("А"), start("Б"));
+    befriend(&a, &b);
+    see(&a, &b);
+    see(&b, &a);
+    let (x, y) = (a.e.me.id, b.e.me.id);
+    assert!(a.e.say(y, "зустріч о 5") && a.e.say(y, "зайве"));
+    wait("дійшли", || b.e.chat(x).len() == 2 && a.e.chat(y).iter().all(|m| m.ok));
+    let (one, two) = (a.e.chat(y)[0].id.clone(), a.e.chat(y)[1].id.clone());
+    // Відповідь знає, про що вона, на обох боках.
+    assert!(b.e.say_to(x, "буду", Some(one.clone())));
+    wait("відповідь", || a.e.chat(y).iter().any(|m| m.text == "буду" && m.re.as_deref() == Some(&one)));
+    let theirs = a.e.chat(y).into_iter().find(|m| !m.out).unwrap().id;
+    // Чужого не змінити навіть у себе.
+    assert!(!a.e.amend(y, &theirs, "не буду") && !a.e.erase(y, &theirs));
+    assert!(a.e.amend(y, &one, "зустріч о 6") && a.e.erase(y, &two));
+    wait("зміни", || { let c = b.e.chat(x); c[0].text == "зустріч о 6" && c[0].edited && c[1].gone && c[1].text.is_empty() });
+    wait("доставлено", || a.e.chat(y).iter().all(|m| !m.todo));
+    assert!(!a.e.amend(y, &two, "воскресло"), "видалене не повертається");
+    assert!(!fs::read_to_string(b.dir.join("chat.json")).unwrap().contains("зайве"), "на диску теж немає");
+    // Інший зараз вимкнений: зміни дійдуть потім, а не надіслане взагалі зникне без сліду.
+    let (dir, dest) = (b.dir.clone(), b.dest.clone());
+    b.e.shutdown();
+    wait("зник", || !a.e.device(y).unwrap().online());
+    assert!(a.e.amend(y, &one, "зустріч о 7") && a.e.say(y, "чернетка"));
+    let d = a.e.chat(y).last().unwrap().id.clone();
+    assert!(a.e.erase(y, &d));
+    a.e.clear_chat(y);
+    assert!(a.e.chat(y).is_empty());
+    // Видалення в обох переживає навіть очищення чату.
+    a.e.say(y, "ще одне");
+    std::mem::forget(b);
+    let b = K { e: Engine::start_on(&dir, "Б", dest, Box::new(NoPlatform), 0, 0).unwrap(), dest: tmp(), dir };
+    a.e.refresh();
+    b.e.refresh();
+    wait("останнє", || b.e.chat(x).last().is_some_and(|m| m.text == "ще одне"));
+    assert!(b.e.chat(x).iter().all(|m| m.text != "чернетка"));
+    let o = a.e.chat(y).last().unwrap().id.clone();
+    a.e.erase(y, &o);
+    a.e.clear_chat(y);
+    assert!(a.e.chat(y).is_empty());
+    wait("стерто й там", || b.e.chat(x).last().is_some_and(|m| m.gone));
+}
+#[test]
+fn receiver_can_pause_and_go_on() {
+    let _g = one();
+    let (a, b) = friends();
+    slow(&a, 20);
+    let f = big(60);
+    let u = a.e.send(&[b.e.me.id], Payload::Files(vec![f.clone()]))[0];
+    wait("пішло", || b.e.transfers().iter().any(|t| t.done > 8_000_000));
+    let v = b.e.transfers()[0].uid;
+    assert!(b.e.transfers()[0].can_pause());
+    b.e.pause(v, true);
+    wait("обидва на паузі", || state(&b, v) == State::Paused && state(&a, u) == State::Paused);
+    // Продовжити може лише той, хто зупинив.
+    assert!(!a.e.transfers()[0].can_pause() && b.e.transfers()[0].can_pause());
+    let was = b.e.transfers()[0].done;
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!((state(&b, v), state(&a, u), b.e.transfers()[0].done), (State::Paused, State::Paused, was));
+    b.e.pause(v, false);
+    wait("кінець", || state(&a, u) == State::Done && state(&b, v) == State::Done);
+    assert_eq!(fs::read(b.dest.join("великий.bin")).unwrap(), fs::read(&f).unwrap());
+    assert_eq!(b.e.history().len(), 1, "це одна передача, а не дві");
+}
+#[test]
+fn sender_can_give_up_while_receiver_holds() {
+    let _g = one();
+    let (a, b) = friends();
+    slow(&a, 20);
+    let u = a.e.send(&[b.e.me.id], Payload::Files(vec![big(60)]))[0];
+    wait("пішло", || b.e.transfers().iter().any(|t| t.done > 4_000_000));
+    let v = b.e.transfers()[0].uid;
+    b.e.pause(v, true);
+    wait("пауза", || state(&a, u) == State::Paused);
+    a.e.cancel(u);
+    wait("обидва знають", || state(&a, u) == State::Cancelled && state(&b, v) == State::Cancelled);
+    wait("прибрано", || names(&b.dest).is_empty());
+    // І навпаки: скасувати може той, хто зупинив.
+    let u = a.e.send(&[b.e.me.id], Payload::Files(vec![big(60)]))[0];
+    wait("пішло", || b.e.transfers().iter().any(|t| t.live() && t.done > 4_000_000));
+    let v = b.e.transfers().iter().find(|t| t.live()).unwrap().uid;
+    b.e.pause(v, true);
+    wait("пауза", || state(&a, u) == State::Paused);
+    b.e.cancel(v);
+    wait("відправник знає", || matches!(state(&a, u), State::Rejected | State::Cancelled));
+}
+#[test]
+fn localsend_takes_only_chosen_files() {
+    let _g = one();
+    struct H(PathBuf, Mutex<u64>);
+    impl Handler for H {
+        fn decide(&self, o: &Offered) -> Choice { Choice::Accept { dest: self.0.clone(), dup: Dup::Rename, mark: false, skip: o.files.iter().enumerate().filter(|f| f.1.path != "так.txt").map(|f| f.0 as u32).collect() } }
+        fn started(&self, _: [u8; 32], o: &Offered) { *self.1.lock().unwrap() = o.bytes; }
+    }
+    let dest = tmp();
+    let h = Arc::new(H(dest.clone(), Mutex::new(0)));
+    let (a, b) = (Arc::new(Identity::load_or_create(&tmp()).unwrap()), Arc::new(Identity::load_or_create(&tmp()).unwrap()));
+    let lb = localsend::LocalSend::start(b.clone(), "Б", 0, h.clone()).unwrap();
+    let la = localsend::LocalSend::start(a, "А", 0, h.clone()).unwrap();
+    let p = localsend::Peer { id: b.id, info: localsend::Info { alias: "Б".into(), fingerprint: b.sha.clone(), protocol: "https".into(), ..Default::default() }, addr: ([127, 0, 0, 1], lb.port()).into(), seen: Instant::now() };
+    let d = tmp();
+    let v: Vec<_> = ["ні.txt", "так.txt", "теж ні.txt"].iter().map(|n| { let f = d.join(n); fs::write(&f, n.repeat(10)).unwrap(); f }).collect();
+    la.send(&p, &Payload::Files(v), &Progress::default(), &Limiter::default()).unwrap();
+    assert_eq!(names(&dest), ["так.txt"]);
+    assert_eq!(*h.1.lock().unwrap(), "так.txt".len() as u64 * 10);
+}
+/// Проти старої версії: OLD=<peer попередньої версії> cargo test --test engine -- --ignored old_
+#[test]
+#[ignore]
+fn old_sender_waits_through_our_pause() {
+    let _g = one();
+    let Some(old) = std::env::var_os("OLD") else { return };
+    let b = start("Новий");
+    let (d, f) = (tmp(), big(60));
+    let mut c = std::process::Command::new(old).args([d.as_os_str(), "Старий".as_ref(), f.as_os_str(), "20".as_ref(), "Новий".as_ref()]).stderr(std::process::Stdio::null()).spawn().unwrap();
+    wait("запит", || uid(&b).is_some());
+    b.e.answer(uid(&b).unwrap(), Reply::yes(true));
+    wait("пішло", || b.e.transfers().iter().any(|t| t.done > 8_000_000));
+    let v = b.e.transfers()[0].uid;
+    b.e.pause(v, true);
+    std::thread::sleep(Duration::from_secs(8));
+    assert_eq!(state(&b, v), State::Paused);
+    b.e.pause(v, false);
+    wait("кінець", || state(&b, v) == State::Done);
+    assert_eq!(fs::read(b.dest.join("великий.bin")).unwrap(), fs::read(&f).unwrap());
+    c.kill().unwrap();
+    let _ = c.wait();
 }

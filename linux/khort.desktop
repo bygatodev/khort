@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=khort
+GenericName=File transfer
+GenericName[uk]=Передача файлів
+Comment=Send files between your devices
+Comment[uk]=Файли між вашими пристроями
+Exec=khort %F
+Icon=khort
+Terminal=false
+Categories=Network;FileTransfer;Utility;
+Keywords=share;send;files;передача;файли;
+StartupWMClass=gato.khort
+StartupNotify=true

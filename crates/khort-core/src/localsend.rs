@@ -260,13 +260,18 @@ fn prepare(i: &Inner, b: &[u8], addr: SocketAddr, peek: &TcpStream) -> io::Resul
     let c = i.h.decide(&of);
     let _ = peek.set_read_timeout(Some(Duration::from_secs(120)));
     i.asking.store(false, SeqCst);
-    let Choice::Accept { dest, dup, mark, .. } = c else { return Ok((403, vec![])) };
+    let Choice::Accept { dest, dup, mark, skip } = c else { return Ok((403, vec![])) };
     if of.text.is_some() { i.h.finished(key, &[]); return Ok((204, vec![])); }
+    // Від решти людина відмовилась: ключів до тих файлів відправник не отримає, тож і не надішле.
+    let total = total - of.files.iter().enumerate().filter(|f| skip.contains(&(f.0 as u32))).map(|f| f.1.size).sum::<u64>();
+    let mut of = of;
+    if !skip.is_empty() { let mut n = 0; of.files.retain(|_| { n += 1; !skip.contains(&(n - 1)) }); of.bytes = total; }
+    if of.files.is_empty() { return Ok((403, vec![])); }
     fs::create_dir_all(&dest)?;
     if fs4::available_space(&dest).is_ok_and(|a| a < total.saturating_add(64 << 20)) { return Ok((507, vec![])); }
     let sid = token();
     let stage = dest.join(format!(".khort-ls-{sid}"));
-    let files: HashMap<_, _> = p.files.into_iter().zip(rel).map(|((id, f), r)| (id, Got { path: stage.join(r), size: f.size, token: token(), sha: f.sha256.filter(|s| !s.is_empty()), state: 0 })).collect();
+    let files: HashMap<_, _> = p.files.into_iter().zip(rel).enumerate().filter(|x| !skip.contains(&(x.0 as u32))).map(|(_, ((id, f), r))| (id, Got { path: stage.join(r), size: f.size, token: token(), sha: f.sha256.filter(|s| !s.is_empty()), state: 0 })).collect();
     let out = serde_json::to_vec(&Prepared { session_id: sid.clone(), files: files.iter().map(|(k, v)| (k.clone(), v.token.clone())).collect() })?;
     fs::create_dir_all(&stage)?;
     *i.session.lock().unwrap() = Some(Session { sid, ip: addr.ip(), key, stage, dest, dup, mark, files, done: 0, last: Instant::now() });

@@ -24,6 +24,7 @@ jobs:
           cargo audit
           cargo audit -f crates/setup/Cargo.lock
           cargo audit -f crates/key/Cargo.lock
+          cargo audit -f android/Cargo.lock
   windows:
     runs-on: ubuntu-24.04
     timeout-minutes: 60

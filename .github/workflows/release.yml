@@ -1,6 +1,7 @@
 # Запуск кнопкою: Actions → Release → Run workflow. Збирає чернетку випуску, її бачить лише автор.
 # Мітка vX.Y.Z з'являється сама, коли автор публікує чернетку.
-# Далі автор підписує khort-setup.exe на своєму ПК (crates/key), додає khort-setup.sig і публікує.
+# Далі автор підписує файли на своєму ПК, додає khort-setup.sig, khort-files.sig і khort-android.apk та публікує (CONTRIBUTING.md).
+# APK збирають і підписують там, де лежить ключ Android: на GitHub його теж немає.
 # Ключа підпису на GitHub немає навмисно: зламаний обліковий запис не дасть змоги підсунути оновлення.
 name: Release
 on:
@@ -19,6 +20,19 @@ jobs:
           rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu
       - run: cargo test --release --locked --workspace
       - run: bash build.sh
+      - name: Linux packages
+        run: |
+          sudo apt-get install -y squashfs-tools
+          rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
+          pip install --break-system-packages ziglang==0.17.1
+          cargo install cargo-zigbuild --locked
+          R=https://github.com/AppImage/type2-runtime/releases/download/20251108
+          curl -fsSLO "$R/runtime-x86_64" -O "$R/runtime-aarch64"
+          sha256sum -c <<S
+          2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  runtime-x86_64
+          00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444  runtime-aarch64
+          S
+          for a in x86_64 aarch64; do ARCH=$a RUNTIME="$PWD/runtime-$a" bash linux/build.sh; done
       - name: Release files
         run: |
           V="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
@@ -30,4 +44,4 @@ jobs:
         run: |
           cd out
           gh release create "v$V" --draft --target "$GITHUB_SHA" --title "khort $V" --notes-file notes.md \
-            khort-setup.exe khort-portable.zip khort-setup.txt SHA256SUMS.txt
+            khort-setup.exe khort-portable.zip khort-setup.txt SHA256SUMS.txt $(cat files.txt)

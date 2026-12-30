@@ -35,6 +35,8 @@ pub struct Identity {
     pub ls_server: Arc<ServerConfig>,
     /// SHA-256 сертифіката, як прийнято в LocalSend.
     pub sha: String,
+    /// Ключі пар: з ними стукаємо до довірених. Наповнює рушій.
+    pub knocks: std::sync::Mutex<std::collections::HashMap<DeviceId, [u8; 32]>>,
 }
 
 impl Identity {
@@ -83,7 +85,7 @@ impl Identity {
             .with_protocol_versions(tls13).map_err(io::Error::other)?
             .with_client_cert_verifier(v)
             .with_single_cert(certs, key).map_err(io::Error::other)?;
-        Ok(Self { id, client: Arc::new(client), server: Arc::new(server), ls_server: Arc::new(ls_server), sha })
+        Ok(Self { id, client: Arc::new(client), server: Arc::new(server), ls_server: Arc::new(ls_server), sha, knocks: Default::default() })
     }
 }
 

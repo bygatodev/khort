@@ -1,5 +1,23 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+#[cfg(any(windows, desk))]
+mod apps;
+#[cfg(any(mobile, test))]
+#[cfg_attr(not(mobile), allow(dead_code))]
+mod droid;
 mod lang;
+#[cfg_attr(mobile, allow(dead_code))]
+mod report;
+#[cfg(desk)]
+mod nix;
+#[cfg(target_os = "android")]
+#[path = "nodialog.rs"]
+mod rfd;
+#[cfg(not(target_os = "android"))]
+mod screen;
+#[cfg(mobile)]
+mod shoot;
+#[cfg_attr(any(mobile, not(windows)), allow(dead_code))]
+mod sizes;
 mod ui;
 mod update;
 #[cfg(windows)]
@@ -13,18 +31,26 @@ use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const TRIAL: bool = option_env!("KHORT_TRIAL").is_some();
+/// Пробна версія ставиться поруч зі звичайною: своя папка, свої дані й записи в реєстрі.
+#[cfg_attr(not(any(windows, desk)), allow(dead_code))]
+pub const ID: &str = if TRIAL { "khort-proba" } else { "khort" };
 /// Ready: те, що чекає на надсилання, і кому, якщо вже відомо.
-pub enum Cmd { Small, Full, Request, Ready(Payload, Option<khort_core::DeviceId>), SendClip, #[cfg_attr(not(windows), allow(dead_code))] SendSel, Quit }
+pub enum Cmd { Small, Full, Request, #[cfg_attr(not(any(windows, desk)), allow(dead_code))] Chat(khort_core::DeviceId), Ready(Payload, Option<khort_core::DeviceId>), SendClip, #[cfg_attr(not(windows), allow(dead_code))] SendSel, Quit }
 /// Спільне для вікна, трею та клавіш.
 #[derive(Default)]
-pub struct Shared { cmds: Mutex<Vec<Cmd>>, ctx: Mutex<Option<egui::Context>>, pub visible: AtomicBool, pub quit: AtomicBool, /// Вікно значка біля годинника.
+pub struct Shared { cmds: Mutex<Vec<Cmd>>, pub ctx: Mutex<Option<egui::Context>>, pub visible: AtomicBool, /// Чи було вікно видно до того, як його показав запит.
+    pub was: AtomicBool, pub quit: AtomicBool, /// Вікно значка біля годинника.
     pub tray: std::sync::atomic::AtomicIsize,
+    /// Є куди сховати вікно: значок біля годинника працює.
+    #[cfg_attr(mobile, allow(dead_code))] pub nook: AtomicBool,
     /// Нова версія, яку знайшла фонова перевірка.
     pub found: Mutex<Option<update::Info>> }
 impl Shared {
     pub fn push(&self, c: Cmd) {
         // Вихід зі схованого вікна завершує фоновий потік: показувати нічого.
-        let show = !matches!(c, Cmd::SendClip | Cmd::SendSel) && !(cfg!(windows) && matches!(c, Cmd::Quit) && !self.visible.load(SeqCst));
+        let show = !matches!(c, Cmd::SendClip | Cmd::SendSel) && !(cfg!(any(windows, desk)) && matches!(c, Cmd::Quit) && !self.visible.load(SeqCst));
         self.cmds.lock().unwrap().push(c);
         if show { self.show(); }
         self.repaint();
@@ -32,7 +58,7 @@ impl Shared {
     fn show(&self) {
         #[cfg(windows)]
         win::show();
-        self.visible.store(true, SeqCst);
+        self.was.store(self.visible.swap(true, SeqCst), SeqCst);
     }
     pub fn repaint(&self) { if let Some(c) = &*self.ctx.lock().unwrap() { c.request_repaint(); } }
     pub fn take(&self) -> Vec<Cmd> { std::mem::take(&mut *self.cmds.lock().unwrap()) }
@@ -42,11 +68,14 @@ pub fn data_dir() -> PathBuf {
     // Портативна версія: файл khort.portable поруч із програмою.
     if let Some(d) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)).filter(|d| d.join("khort.portable").exists()) { return d.join("khort-data"); }
     if let Some(d) = std::env::var_os("KHORT_DATA") { return d.into(); }
-    std::env::var_os("APPDATA").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config"))).unwrap_or_else(std::env::temp_dir).join("khort")
+    std::env::var_os("APPDATA").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config"))).unwrap_or_else(std::env::temp_dir).join(if cfg!(any(windows, desk)) { ID } else { "khort" })
 }
 fn downloads() -> PathBuf {
     #[cfg(windows)]
     if let Some(d) = win::downloads() { return d.join("Khort"); }
+    #[cfg(desk)]
+    return nix::downloads();
+    #[cfg(not(desk))]
     std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_default().join("Downloads").join("Khort")
 }
 fn pc_name() -> String { std::env::var("COMPUTERNAME").or_else(|_| std::fs::read_to_string("/etc/hostname")).map(|s| s.trim().to_string()).ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "khort".into()) }
@@ -62,26 +91,58 @@ pub fn what(s: &str) -> String {
 pub fn toast(s: &Settings, title: &str, text: &str, open: Option<&Path>, folder: Option<&Path>) {
     #[cfg(windows)]
     win::toast(title, text, open, folder, !s.toast_hide, s.sound);
-    #[cfg(not(windows))]
+    #[cfg(target_os = "android")]
+    { let _ = (s, open, folder); droid::notify(title, text); }
+    #[cfg(desk)]
+    { let _ = open; let f = folder.map(Path::to_path_buf); nix::toast(title, text, !s.toast_hide, f.map(|f| Box::new(move || nix::reveal(&f)) as Box<dyn FnOnce() + Send>)); }
+    #[cfg(not(any(windows, desk, target_os = "android")))]
     println!("[{title}] {text} {open:?} {folder:?} {}", s.sound);
 }
 /// Відкривати одним клацанням можна лише те, що само не запускається.
+#[cfg_attr(target_os = "android", allow(dead_code))]
 fn harmless(p: &Path) -> bool {
     p.is_dir() || p.extension().and_then(|e| e.to_str()).is_some_and(|e| ["jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "pdf", "txt", "md", "csv", "mp3", "flac", "wav", "ogg", "m4a", "mp4", "mkv", "mov", "avi", "webm", "docx", "xlsx", "pptx", "odt", "ods", "zip", "7z", "rar", "stl", "3mf", "step", "stp", "obj"].contains(&e.to_ascii_lowercase().as_str()))
 }
+#[cfg(target_os = "android")]
+pub fn clipboard(text: &str) { droid::clip_set(text); }
+#[cfg(target_os = "android")]
+pub fn from_clipboard(_: &Engine) -> Option<Payload> { droid::clip_get().map(Payload::Text) }
+#[cfg(not(target_os = "android"))]
 pub fn clipboard(text: &str) { if let Ok(mut c) = arboard::Clipboard::new() { let _ = c.set_text(text); } }
-pub fn from_clipboard() -> Option<Payload> {
+#[cfg(not(target_os = "android"))]
+pub fn from_clipboard(e: &Engine) -> Option<Payload> {
     let mut c = arboard::Clipboard::new().ok()?;
     if let Some(f) = c.get().file_list().ok().filter(|f| !f.is_empty()) { return Some(Payload::Files(f)); }
-    c.get_text().ok().filter(|t| !t.is_empty()).map(Payload::Clip)
+    if let Some(t) = c.get_text().ok().filter(|t| !t.is_empty()) { return Some(Payload::Clip(t)); }
+    drop(c);
+    screen::take(&e.shots()).map(|s| Payload::Files(vec![s.path]))
 }
 fn send_clip(e: &Arc<Engine>, sh: &Shared) {
     let s = e.settings();
-    let Some(p) = from_clipboard() else { return toast(&s, "khort", tr("Буфер обміну порожній"), None, None) };
+    let Some(p) = from_clipboard(e) else { return toast(&s, "khort", tr("Буфер обміну порожній"), None, None) };
     // Кому саме, вибрано в налаштуваннях. Якщо ні, питаємо у вікні.
     match e.devices().into_iter().find(|d| d.id.to_string() == s.key_to) { Some(d) => { e.send(&[d.id], p); } None => sh.push(Cmd::Ready(p, None)) }
 }
 
+/// Чи наказала компанія працювати лише в захищеному режимі.
+fn policy() -> bool {
+    #[cfg(windows)]
+    { win::policy() }
+    #[cfg(target_os = "android")]
+    { droid::policy() }
+    #[cfg(desk)]
+    { nix::policy() }
+    #[cfg(not(any(windows, desk, target_os = "android")))]
+    { std::env::var_os("KHORT_FORCE").is_some() }
+}
+/// Відбиток, обличчя або PIN самої системи. None: їх не налаштовано.
+#[cfg(not(target_os = "android"))]
+pub fn its_me(why: &str) -> Option<bool> {
+    #[cfg(windows)]
+    { win::its_me(why) }
+    #[cfg(not(windows))]
+    { let _ = why; std::env::var("KHORT_LOCK").ok().map(|v| v == "ok") }
+}
 fn beep() {
     #[cfg(windows)]
     { #[link(name = "user32")] extern "system" { fn MessageBeep(t: u32) -> i32; } unsafe { MessageBeep(0x40); } }
@@ -107,25 +168,39 @@ fn take_inbox(dir: &Path) -> Option<Inbox> {
 fn background(e: Arc<Engine>, sh: Arc<Shared>, dir: PathBuf) {
     let mut pending: Option<(Inbox, Instant)> = None;
     let mut tick = 0u32;
+    let mut inbox = None;
     #[cfg(windows)]
     #[allow(clippy::type_complexity)]
     let mut menu: Option<(bool, bool, bool, Vec<(bool, String, String)>)> = None;
     while !sh.quit.load(SeqCst) {
         std::thread::sleep(Duration::from_millis(150));
-        if std::fs::remove_file(dir.join("inbox").join("quit")).is_ok() { sh.push(Cmd::Quit); }
+        // Тека змінюється, лише коли хтось щось поклав: решту часу диск не турбуємо.
+        let stamp = std::fs::metadata(dir.join("inbox")).and_then(|m| m.modified()).ok();
+        let fresh = stamp != inbox || tick.is_multiple_of(40);
+        inbox = stamp;
+        if fresh && std::fs::remove_file(dir.join("inbox").join("quit")).is_ok() { sh.push(Cmd::Quit); }
         // Сховане вікно не малюється й команд не бачить.
-        #[cfg(windows)]
+        #[cfg(any(windows, desk))]
         if !sh.visible.load(SeqCst) && sh.cmds.lock().unwrap().iter().any(|c| matches!(c, Cmd::Quit)) {
             sh.quit.store(true, SeqCst);
+            #[cfg(windows)]
             win::tray_off(sh.tray.load(SeqCst));
             e.shutdown();
             std::process::exit(0);
         }
         // Провідник запускає khort окремо для кожного файлу: збираємо їх разом.
-        if let Some(v) = take_inbox(&dir) { let p = pending.get_or_insert((Inbox::new(), Instant::now())); for (k, f) in v { p.0.entry(k).or_default().extend(f); } p.1 = Instant::now(); }
+        if let Some(v) = if fresh { take_inbox(&dir) } else { None } { let p = pending.get_or_insert((Inbox::new(), Instant::now())); for (k, f) in v { p.0.entry(k).or_default().extend(f); } p.1 = Instant::now(); }
         if pending.as_ref().is_some_and(|p| p.1.elapsed() > Duration::from_millis(500)) {
             for (to, v) in pending.take().unwrap().0 { sh.push(if v.is_empty() { Cmd::Small } else { Cmd::Ready(Payload::Files(v), to.and_then(|t| khort_core::DeviceId::parse(&t))) }); }
         }
+        // Правило компанії могло з'явитися, поки програма працює.
+        if tick % 200 == 0 { e.force(policy()); }
+        // Під час входу у Windows звичайна версія могла запуститись пізніше за нас.
+        #[cfg(windows)]
+        if TRIAL && tick % 70 == 69 && e.trouble.lock().unwrap().is_some() { win::rest_regular(); }
+        // Екран погас або вікно сховане: чату ніхто не бачить.
+        #[cfg(mobile)]
+        if !sh.visible.load(SeqCst) { *e.reading.lock().unwrap() = None; }
         let s = e.settings();
         let quiet = s.dnd || !s.notify;
         tick += 1;
@@ -138,6 +213,10 @@ fn background(e: Arc<Engine>, sh: Arc<Shared>, dir: PathBuf) {
                 win::show_progress((!live.is_empty()).then_some((d, t)), sh.tray.load(SeqCst), &tip);
                 if s.awake && live.iter().any(|t| t.state == State::Active) && tick.is_multiple_of(100) { win::stay_awake(); }
             }
+            #[cfg(target_os = "android")]
+            droid::busy(!live.is_empty());
+            #[cfg(target_os = "android")]
+            if tick.is_multiple_of(200) && live.is_empty() && e.queued().is_empty() { tidy_sent(); }
             #[cfg(not(windows))]
             let _ = live;
             // Меню Провідника: довірені, улюблені перші. Переписуємо, лише коли щось змінилося.
@@ -151,14 +230,34 @@ fn background(e: Arc<Engine>, sh: Arc<Shared>, dir: PathBuf) {
         }
         for ev in e.events() {
             match ev {
+                Event::Request if cfg!(target_os = "android") => { if !sh.visible.load(SeqCst) { let n = e.with_request(|r| r.name.clone()).or_else(|| e.meeting().map(|m| m.name)).unwrap_or_default(); toast(&s, &tf("{} хоче з'єднатися", &[&n]), tr("Натисніть, щоб відповісти"), None, None); } sh.push(Cmd::Request) }
                 Event::Request => { if s.sound { beep(); } sh.push(Cmd::Request) }
                 Event::Text { from, text, copy } => {
                     if copy { clipboard(&text); }
                     if !quiet { toast(&s, &tf("{}: текст уже в буфері", &[&from]), &text, None, None); }
                 }
-                Event::Received { from, what: w, paths, trusted } if !quiet => {
+                // Текст на заблокованому екрані бачать усі, тож у захищеному режимі або під замком не показуємо ні його, ні від кого він.
+                Event::Chat { id, from, text } => if !quiet && !(cfg!(mobile) && sh.visible.load(SeqCst)) {
+                    let (a, b) = if s.safe || s.lock { ("khort".to_string(), tr("Нове повідомлення").to_string()) } else { (from, text.chars().take(200).collect()) };
+                    #[cfg(windows)]
+                    { let sh = sh.clone(); win::toast_go(&a, &b, !s.toast_hide, s.sound, Some(Box::new(move || sh.push(Cmd::Chat(id))))); }
+                    #[cfg(target_os = "android")]
+                    droid::notify_chat(&a, &b, id);
+                    #[cfg(desk)]
+                    { let sh = sh.clone(); nix::toast(&a, &b, !s.toast_hide, Some(Box::new(move || sh.push(Cmd::Chat(id))))); }
+                    #[cfg(not(any(windows, desk, target_os = "android")))]
+                    { let _ = id; toast(&s, &a, &b, None, None); }
+                },
+                #[cfg(target_os = "android")]
+                Event::Received { from, what: w, paths, .. } => { droid::scan(&paths); if !quiet && !sh.visible.load(SeqCst) { toast(&s, &tf("Отримано від {}", &[&ui::who(&from)]), &what(&w), None, None); } }
+                #[cfg(not(target_os = "android"))]
+                Event::Received { from, what: w, paths, trusted } => {
+                    // Знімок екрана чекають, щоб одразу вставити.
+                    let put = s.shot_clip && trusted && paths.len() == 1 && screen::is(&paths[0]) && screen::put(&paths[0]);
+                    if quiet { continue; }
+                    if put { toast(&s, &tf("Знімок екрана від {}", &[&ui::who(&from)]), tr("Він уже в буфері обміну, можна вставляти"), Some(&paths[0]), paths[0].parent()); continue; }
                     let one = (paths.len() == 1).then(|| paths[0].as_path());
-                    toast(&s, &tf("Отримано від {}", &[&from]), &what(&w), one.filter(|p| trusted && harmless(p)), paths.first().and_then(|p| p.parent()));
+                    toast(&s, &tf("Отримано від {}", &[&ui::who(&from)]), &what(&w), one.filter(|p| trusted && harmless(p)), paths.first().and_then(|p| p.parent()));
                 }
                 Event::Sent { to, what: w } if !quiet && !sh.visible.load(SeqCst) => toast(&s, &tf("Надіслано на {}", &[&to]), &what(&w), None, None),
                 Event::Failed { name, what: w, why, .. } if !quiet && !sh.visible.load(SeqCst) => toast(&s, &tf("{}: не вийшло", &[&name]), &format!("{}. {}", what(&w), lang::msg(&why)), None, None),
@@ -174,11 +273,17 @@ fn background(e: Arc<Engine>, sh: Arc<Shared>, dir: PathBuf) {
     }
 }
 
+/// Копії вже надісланих файлів, які дали інші програми.
+#[cfg(target_os = "android")]
+fn tidy_sent() {
+    let Some(d) = std::env::var_os("HOME").map(|h| PathBuf::from(h).join("send")) else { return };
+    for f in std::fs::read_dir(d).into_iter().flatten().flatten() { if f.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|t| t.as_secs() > 900) { let _ = std::fs::remove_dir_all(f.path()); } }
+}
 /// Портативна версія: дані лежать поруч із програмою.
 pub fn portable(dir: &Path) -> bool { dir.ends_with("khort-data") }
 
 /// Перевіряє оновлення через хвилину після запуску й далі раз на добу, навіть коли вікно сховане.
-fn updater(e: Arc<Engine>, sh: Arc<Shared>, portable: bool) {
+pub fn updater(e: Arc<Engine>, sh: Arc<Shared>, portable: bool) {
     let mut next = Instant::now() + Duration::from_secs(if cfg!(debug_assertions) || option_env!("KHORT_TEST_KEY").is_some() { 5 } else { 60 });
     let mut told = String::new();
     while !sh.quit.load(SeqCst) {
@@ -192,7 +297,7 @@ fn updater(e: Arc<Engine>, sh: Arc<Shared>, portable: bool) {
         let Some(i) = found else { continue };
         *sh.found.lock().unwrap() = Some(i.clone());
         sh.repaint();
-        if s.update_auto && !portable {
+        if s.update_auto && !portable && i.ours() && update::quiet() {
             // Лише коли нікому не заважаємо.
             while (e.busy() || sh.visible.load(SeqCst)) && !sh.quit.load(SeqCst) { std::thread::sleep(Duration::from_secs(20)); }
             if sh.quit.load(SeqCst) { return; }
@@ -202,11 +307,42 @@ fn updater(e: Arc<Engine>, sh: Arc<Shared>, portable: bool) {
     }
 }
 
+/// Правила брандмауера Windows мають вигляд «v2.30|Action=Allow|Active=TRUE|Dir=In|Profile=Private|App=C:\\…|».
+/// Заборона сильніша за дозвіл; дозвіл потрібен для всіх видів мереж, бо домашній Wi-Fi часто вважається публічним.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn wall_allows(rules: &[String], exe: &str) -> bool {
+    let (mut private, mut public) = (false, false);
+    for r in rules {
+        let v: Vec<&str> = r.trim_matches('"').split('|').collect();
+        let get = |k: &str| v.iter().find_map(|x| x.strip_prefix(k));
+        if get("Active=") != Some("TRUE") || get("Dir=") != Some("In") || get("App=").is_none_or(|a| { let (a, e) = (a.replace("\\\\", "\\").to_lowercase(), exe.to_lowercase()); a != e && !(a.starts_with('%') && a.splitn(3, '%').nth(2).is_some_and(|t| e.ends_with(t))) }) { continue; }
+        if get("Action=") == Some("Block") { return false; }
+        let on: Vec<&str> = v.iter().filter_map(|x| x.strip_prefix("Profile=")).collect();
+        private |= on.is_empty() || on.contains(&"Private");
+        public |= on.is_empty() || on.contains(&"Public");
+    }
+    private && public
+}
+/// ПК з акумулятором показуємо як ноутбук.
+fn laptop() -> bool {
+    #[cfg(windows)]
+    { return win::battery(); }
+    #[cfg(not(windows))]
+    std::path::Path::new("/sys/class/power_supply/BAT0").exists()
+}
+#[cfg_attr(target_os = "android", allow(dead_code))]
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |a: &str| args.iter().any(|x| x == a);
     let dir = data_dir();
     let _ = std::fs::create_dir_all(&dir);
+    // У Linux листування й ключ пристрою захищає лише доступ до теки: інші користувачі цього ПК туди не заходять.
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)); }
+    #[cfg(windows)]
+    if has("--go-back") { return win::go_back_now(&args); }
+    #[cfg(not(mobile))]
+    sizes::open(dir.join("windows.txt"));
     lang::set(&std::fs::read(dir.join("settings.json")).ok().and_then(|b| serde_json::from_slice::<Settings>(&b).ok()).map(|s| s.lang).unwrap_or_default());
     #[cfg(windows)]
     {
@@ -233,7 +369,7 @@ fn main() {
             if lock.is_ok_and(|f| !matches!(fs4::fs_std::FileExt::try_lock_exclusive(&f), Ok(true))) { win::message(tr("khort зараз працює. Закрийте його через значок біля годинника й спробуйте ще раз."), false); return; }
             if !has("--quiet") && !win::message(tr("Видалити khort? Отримані файли залишаться."), true) { return; }
             let purge = !has("--quiet") && win::message(tr("Видалити також налаштування, історію та список довірених пристроїв?"), true);
-            return win::uninstall(purge);
+            return win::uninstall(purge, has("--quiet"));
         }
     }
     let to = args.iter().position(|a| a == "--to").and_then(|i| args.get(i + 1)).cloned();
@@ -242,7 +378,13 @@ fn main() {
     if let Ok(f) = &lock { if !matches!(fs4::fs_std::FileExt::try_lock_exclusive(f), Ok(true)) { return hand_over(&dir, &files, to.as_deref()); } }
     let _ = take_inbox(&dir);
     let _ = std::fs::remove_file(dir.join("inbox").join("quit"));
+    report::arm(&dir);
+    // Нова версія ще нічого не змінила: саме час для копії.
+    if let Some(s) = std::fs::read(dir.join("settings.json")).ok().and_then(|b| serde_json::from_slice::<Settings>(&b).ok()) { report::backup(&dir, &s.seen); }
 
+    // Обидві версії слухають той самий порт, тож звичайну просимо закритись.
+    #[cfg(windows)]
+    if TRIAL { win::rest_regular(); }
     #[cfg(windows)]
     let os = win::Os::new();
     #[cfg(windows)]
@@ -251,9 +393,9 @@ fn main() {
     let platform: Box<dyn Platform> = Box::new(NoPlatform);
     #[cfg(windows)]
     khort_core::discovery::set_kinds(win::kinds);
-    // Портативна версія ходить між ПК на флешці, тож до облікового запису її прив'язувати не можна.
+    // Портативна версія ходить між ПК на флешці, тож до облікового запису її прив'язувати не можна. Пробна нікуди не ходить.
     #[cfg(windows)]
-    if !portable(&dir) { khort_core::vault::set(khort_core::vault::Vault { seal: win::seal, open: win::unseal }); }
+    if TRIAL || !portable(&dir) { khort_core::vault::set(khort_core::vault::Vault { seal: win::seal, open: win::unseal }); }
     let engine = match Engine::start(&dir, &pc_name(), downloads(), platform) {
         Ok(e) => e,
         Err(e) => {
@@ -269,26 +411,39 @@ fn main() {
     {
         win::app_id();
         os.attach(&engine);
+        win::watch_nets();
         os.bluetooth_on(engine.settings().bt);
         os.air_on();
     }
-    let tray = has("--tray") && engine.settings().ready;
+    khort_core::discovery::set_me(if cfg!(mobile) { "phone" } else if laptop() { "laptop" } else { "" });
+    #[cfg(all(mobile, not(target_os = "android")))]
+    { droid::pretend(); let mut s = engine.settings(); if !s.ready { s.ready = true; engine.set(s); } }
+    sh.nook.store(cfg!(any(windows, target_os = "macos")), SeqCst); // На Mac уточнить вікно, коли створить значок.
+    #[cfg(all(desk, not(target_os = "macos")))]
+    sh.nook.store(nix::tray(sh.clone()), SeqCst);
+    // Нікуди сховатись: краще показати вікно, ніж працювати непомітно й без виходу.
+    let tray = has("--tray") && engine.settings().ready && sh.nook.load(SeqCst);
     if !files.is_empty() { sh.cmds.lock().unwrap().push(Cmd::Ready(Payload::Files(files), to.and_then(|t| khort_core::DeviceId::parse(&t)))); }
     { let (e, s, d) = (engine.clone(), sh.clone(), dir.clone()); std::thread::spawn(move || background(e, s, d)); }
+    #[cfg(any(windows, desk))]
+    apps::start(&engine);
     if update::enabled() { update::tidy(); let (e, s, p) = (engine.clone(), sh.clone(), portable(&dir)); std::thread::spawn(move || updater(e, s, p)); }
 
     let icon = egui::IconData { rgba: include_bytes!("../../assets/icon64.rgba").to_vec(), width: 64, height: 64 };
     let opt = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("khort").with_inner_size([480.0, 500.0]).with_decorations(false).with_icon(icon).with_visible(!tray).with_app_id("gato.khort"),
+        viewport: egui::ViewportBuilder::default().with_title("khort").with_inner_size(if cfg!(mobile) { [411.0, 880.0] } else { [480.0, 500.0] }).with_decorations(false).with_icon(icon).with_visible(!tray).with_app_id("gato.khort"),
         centered: true,
-        renderer: eframe::Renderer::Glow,
+        renderer: eframe::Renderer::Glow, vsync: false,
         ..Default::default()
     };
     sh.visible.store(!tray, SeqCst);
-    if tray { std::env::set_var("KHORT_HIDDEN", "1"); }
+    // Позначку могла лишити нам у спадок схована копія, з якої нас запущено.
+    if tray { std::env::set_var("KHORT_HIDDEN", "1"); } else { std::env::remove_var("KHORT_HIDDEN"); }
     let (e, s) = (engine.clone(), sh.clone());
     let r = eframe::run_native("khort", opt, Box::new(move |cc| {
         *s.ctx.lock().unwrap() = Some(cc.egui_ctx.clone());
+        #[cfg(mobile)]
+        let _ = droid::CTX.set(cc.egui_ctx.clone());
         #[cfg(windows)]
         {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -315,6 +470,18 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn firewall_rules_are_understood() {
+        let exe = r"C:\Apps\khort.exe";
+        let rule = |a: &str, p: &str| format!(r"v2.30|Action={a}|Active=TRUE|Dir=In|Protocol=6|{p}App=C:\apps\Khort.exe|Name=khort|");
+        assert!(!super::wall_allows(&[], exe));
+        assert!(super::wall_allows(&[rule("Allow", "")], exe));
+        assert!(!super::wall_allows(&[rule("Allow", "Profile=Private|")], exe));
+        assert!(super::wall_allows(&[rule("Allow", "Profile=Private|Profile=Public|")], exe));
+        assert!(super::wall_allows(&[r"v2.30|Action=Allow|Active=TRUE|Dir=In|App=%ProgramFiles%\khort\khort.exe|".into()], r"C:\Program Files\khort\khort.exe"));
+        assert!(!super::wall_allows(&[rule("Allow", ""), rule("Block", "Profile=Public|")], exe));
+    }
+
     use super::*;
     #[test]
     fn programs_have_no_open_button() {
@@ -336,11 +503,11 @@ mod tests {
     #[test]
     fn everything_is_translated() {
         let mut missing = vec![];
-        for src in [include_str!("main.rs"), include_str!("ui.rs"), include_str!("win.rs"), include_str!("update.rs"), include_str!("../../crates/khort-core/src/recv.rs"), include_str!("../../crates/khort-core/src/send.rs"), include_str!("../../crates/khort-core/src/engine.rs"), include_str!("../../crates/khort-core/src/localsend.rs")] {
+        for src in [include_str!("report.rs"), include_str!("main.rs"), include_str!("ui.rs"), include_str!("pages.rs"), include_str!("phone.rs"), include_str!("shoot.rs"), include_str!("screen.rs"), include_str!("chat.rs"), include_str!("web.rs"), include_str!("nix.rs"), include_str!("../../android/java/dev/bygato/khort/MainActivity.java"), include_str!("../../android/java/dev/bygato/khort/Camera.java"), include_str!("droid.rs"), include_str!("win.rs"), include_str!("update.rs"), include_str!("../../crates/khort-core/src/recv.rs"), include_str!("../../crates/khort-core/src/send.rs"), include_str!("../../crates/khort-core/src/engine.rs"), include_str!("../../crates/khort-core/src/localsend.rs")] {
             let src = src.split("#[cfg(test)]").next().unwrap();
             for l in src.lines().filter(|l| !l.trim_start().starts_with("//")) {
                 for (i, s) in l.split('"').enumerate() {
-                    if i % 2 == 1 && s.chars().any(|c| ('а'..='я').contains(&c)) {
+                    if i % 2 == 1 && s.chars().any(|c| ('\u{400}'..='\u{4ff}').contains(&c)) {
                         // {w} та {} для перекладу те саме.
                         let mut t = s.replace("\\n", "\n");
                         for v in ["{w}", "{e}", "{x}", "{c}", "{port}"] { t = t.replace(v, "{}"); }

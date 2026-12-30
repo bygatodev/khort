@@ -1,5 +1,5 @@
 //! Отримання. Файли збираються в «.khort-…» поруч і лише цілими переходять на своє місце.
-use crate::{identity::*, names, wire::*, CHUNK};
+use crate::{guard::FEATS, identity::*, names, wire::*, CHUNK};
 use rustls::{ServerConnection, StreamOwned};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -32,6 +32,9 @@ pub struct Offered {
     /// Чи відправник ще чекає на відповідь.
     pub alive: Box<dyn Fn() -> bool + Send + Sync>,
 }
+/// Хто постукав: знайомий чи той, хто щойно прочитав наш код.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Caller { Friend(DeviceId), Guest }
 pub trait Handler: Send + Sync + 'static {
     /// Показує запит людині або сам приймає від довіреного.
     fn decide(&self, o: &Offered) -> Choice;
@@ -51,14 +54,32 @@ pub trait Handler: Send + Sync + 'static {
     /// Новий пристрій хоче познайомитись. Блокує, доки людина не звірить код.
     fn pair(&self, _id: DeviceId, _name: &str, _code: &str, _a: &SocketAddr, _alive: &dyn Fn() -> bool) -> bool { false }
     /// Ми підтвердили; both: чи підтвердив інший.
-    fn paired(&self, _id: DeviceId, _name: &str, _both: bool) {}
-    fn card(&self, _id: DeviceId, _c: &Card) -> Card { Card::default() }
+    /// key: спільний ключ пари, feats: що вміє інший.
+    fn paired(&self, _id: DeviceId, _name: &str, _both: bool, _key: [u8; 32], _feats: u32) {}
+    /// Нам показали разове слово з нашого коду. true: довіряємо.
+    fn touched(&self, _id: DeviceId, _name: &str, _word: &str, _key: [u8; 32], _feats: u32) -> bool { false }
+    fn card(&self, _id: DeviceId, _c: &Card, _fresh: [u8; 32]) -> Card { Card::default() }
+    /// Захищений режим: без стукоту знайомого не відповідаємо взагалі.
+    fn locked(&self) -> bool { false }
+    fn knocked(&self, _f: &[u8; crate::guard::LEN]) -> Option<Caller> { None }
+    /// Повідомлення в чат від довіреного. false: чат вимкнено.
+    fn said(&self, _id: DeviceId, _msg: [u8; 16], _text: &str) -> bool { false }
+    /// Відповідь, виправлення або видалення. false: чат вимкнено.
+    fn word(&self, _id: DeviceId, _msg: [u8; 16], _act: Act, _text: &str) -> bool { false }
+    /// Чи дозволено цьому ПК говорити з програмою. Питаємо перед кожним пакетом.
+    fn app_ok(&self, _id: DeviceId, _app: &str) -> bool { false }
+    /// Під'єднати канал до самої програми. None: вона зараз не працює.
+    fn app(&self, _id: DeviceId, _app: &str) -> Option<AppCall> { None }
 }
+/// Прохання й відповідь програми.
+pub type AppCall = Box<dyn FnMut(&[u8]) -> io::Result<Vec<u8>> + Send>;
 
 struct Job {
     key: [u8; 32], dest: PathBuf, dup: names::Dup, mark: bool, from: DeviceId, files: Vec<Entry>, rel: Vec<PathBuf>, stage: PathBuf, skip: HashSet<u32>,
     have: Mutex<(HashSet<(u32, u32)>, File)>,
-    done: AtomicU64, live: AtomicUsize, socks: Mutex<Vec<TcpStream>>, cancelled: AtomicBool,
+    done: AtomicU64, live: AtomicUsize, socks: Mutex<Vec<TcpStream>>, cancelled: AtomicBool, /// Людина на цьому боці натиснула «Пауза».
+    paused: AtomicBool, /// Номер останнього з'єднання, яке тримаємо на паузі: старіші закриваються.
+    held: AtomicU64,
     error: Mutex<Option<String>>,
 }
 type Tls = StreamOwned<ServerConnection, TcpStream>;
@@ -70,13 +91,25 @@ struct Inner {
 }
 pub struct Receiver { inner: Arc<Inner>, pub addr: SocketAddr }
 
+fn six(port: u16) -> io::Result<TcpListener> {
+    let s = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None)?;
+    s.set_only_v6(true)?;
+    // Як і звичайний слухач: на Unix порт після перезапуску вільний одразу, у Windows чужа програма його не перехопить.
+    #[cfg(unix)]
+    s.set_reuse_address(true)?;
+    s.bind(&SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)).into())?;
+    s.listen(128)?;
+    Ok(s.into())
+}
 impl Receiver {
     pub fn start(me: Arc<Identity>, bind: SocketAddr, name: &str, h: Arc<dyn Handler>) -> io::Result<Self> {
         let l = TcpListener::bind(bind)?;
         let addr = l.local_addr()?;
+        // Окремо IPv6 на тому самому порту. Немає його в системі: обійдемось.
+        let six = bind.ip().is_unspecified().then(|| six(addr.port()).ok()).flatten();
         let i = Arc::new(Inner { me, name: Mutex::new(name.into()), port: addr.port(), h, jobs: Default::default(), tokens: Default::default(), conns: AtomicUsize::new(0), stop: AtomicBool::new(false) });
         let inner = i.clone();
-        std::thread::spawn(move || for s in l.incoming() {
+        for l in std::iter::once(l).chain(six) { let i = i.clone(); std::thread::spawn(move || for s in l.incoming() {
             if i.stop.load(SeqCst) { break; }
             let Ok(s) = s else { std::thread::sleep(Duration::from_millis(50)); continue };
             if i.conns.fetch_add(1, SeqCst) >= 128 { i.conns.fetch_sub(1, SeqCst); continue; }
@@ -85,7 +118,7 @@ impl Receiver {
                 let _g = Count(&i.conns);
                 let _ = connection(&i, s);
             });
-        });
+        }); }
         Ok(Self { inner, addr })
     }
     /// «Скасувати» на боці отримувача.
@@ -96,6 +129,14 @@ impl Receiver {
             j.clone().discard();
         }
     }
+    /// «Пауза» й «Продовжити» на боці отримувача. Працює і зі старим відправником: він просто чекає на відповідь.
+    /// false: такої передачі вже немає.
+    pub fn pause(&self, key: [u8; 32], on: bool) -> bool {
+        let g = self.inner.jobs.lock().unwrap();
+        let Some(j) = g.get(&key) else { return false };
+        if j.paused.swap(on, SeqCst) != on && on { j.hang_up(); }
+        true
+    }
     pub fn rename(&self, name: &str) { *self.inner.name.lock().unwrap() = name.into(); }
 }
 impl Drop for Receiver {
@@ -104,6 +145,7 @@ impl Drop for Receiver {
         let mut a = self.addr;
         if a.ip().is_unspecified() { a.set_ip([127, 0, 0, 1].into()); }
         let _ = TcpStream::connect_timeout(&a, Duration::from_millis(300));
+        if self.addr.ip().is_unspecified() { let _ = TcpStream::connect_timeout(&(std::net::Ipv6Addr::LOCALHOST, self.addr.port()).into(), Duration::from_millis(300)); }
     }
 }
 struct Count<'a>(&'a AtomicUsize);
@@ -114,24 +156,40 @@ impl Job {
     fn hang_up(&self) { for s in self.socks.lock().unwrap().drain(..) { let _ = s.shutdown(Shutdown::Both); } }
 }
 
+fn fresh(t: &Tls) -> io::Result<[u8; 32]> { t.conn.export_keying_material([0; 32], b"khort 2 pair key", None).map_err(io::Error::other) }
 fn connection(i: &Inner, mut s: TcpStream) -> io::Result<()> {
     tune(&s)?;
     // Хто підключився й мовчить, довго не тримає місце.
     s.set_read_timeout(Some(Duration::from_secs(10)))?;
     let addr = s.peer_addr()?;
+    let mut b = [0];
+    if s.peek(&mut b)? == 0 { return Ok(()); }
+    let who = if b[0] == crate::guard::TLS { None } else {
+        let mut f = [0; crate::guard::LEN];
+        s.read_exact(&mut f)?;
+        i.h.knocked(&f)
+    };
+    // Сторонньому не кажемо нічого: ні сертифіката, ні помилки.
+    if who.is_none() && i.h.locked() { return Ok(()); }
     let mut c = ServerConnection::new(i.me.server.clone()).map_err(io::Error::other)?;
     while c.is_handshaking() { c.complete_io(&mut s)?; }
     let from = DeviceId::of(c.peer_certificates().and_then(|c| c.first()).ok_or(io::ErrorKind::InvalidData)?);
+    if matches!(who, Some(Caller::Friend(f)) if f != from) { return Err(io::ErrorKind::PermissionDenied.into()); }
+    let guest = who == Some(Caller::Guest);
     let mut t = StreamOwned::new(c, s);
-    if !i.h.allowed(from, &addr) { return Err(io::ErrorKind::PermissionDenied.into()); }
-    match get_small(&mut t)? {
+    if !guest && !i.h.allowed(from, &addr) { return Err(io::ErrorKind::PermissionDenied.into()); }
+    let first = get_small(&mut t)?;
+    // Код з екрана дає лише познайомитись.
+    if guest && !matches!(first, First::Touch { .. }) { return Err(io::ErrorKind::PermissionDenied.into()); }
+    match first {
         First::Card(c) => {
             if !i.h.trusted(from) { return Err(io::ErrorKind::PermissionDenied.into()); }
-            put(&mut t, &i.h.card(from, &c))
+            let k = fresh(&t)?;
+            put(&mut t, &i.h.card(from, &c, k))
         }
-        First::Pair { version, name, commit } => {
+        First::Pair { version, name, commit, feats } => {
             let nonce = random();
-            put(&mut t, &HelloBack { version: VERSION, name: i.name.lock().unwrap().clone(), nonce })?;
+            put(&mut t, &HelloBack { version: VERSION, name: i.name.lock().unwrap().clone(), nonce, feats: FEATS })?;
             if version != VERSION { return Ok(()); }
             let r: [u8; 32] = get_small(&mut t)?;
             if *blake3::hash(&r).as_bytes() != commit { return Err(io::ErrorKind::InvalidData.into()); }
@@ -142,8 +200,41 @@ fn connection(i: &Inner, mut s: TcpStream) -> io::Result<()> {
             let ok = i.h.pair(from, &name, &pair_code(&from, &i.me.id, &r, &nonce), &addr, &alive);
             t.sock.set_read_timeout(Some(Duration::from_secs(180)))?;
             put(&mut t, &ok)?;
-            if ok { i.h.paired(from, &name, get_small::<bool>(&mut t).unwrap_or(false)); }
+            let k = fresh(&t)?;
+            if ok { i.h.paired(from, &name, get_small::<bool>(&mut t).unwrap_or(false), k, feats); }
             Ok(())
+        }
+        First::Name => put(&mut t, &(!i.h.hidden(from)).then(|| i.name.lock().unwrap().clone())),
+        First::Say { id } => {
+            if !i.h.trusted(from) { return Err(io::ErrorKind::PermissionDenied.into()); }
+            let text: String = get_max(&mut t, MAX_TEXT)?;
+            put(&mut t, &i.h.said(from, id, &text))
+        }
+        First::Word { id, act } => {
+            if !i.h.trusted(from) { return Err(io::ErrorKind::PermissionDenied.into()); }
+            let text: String = get_max(&mut t, MAX_TEXT)?;
+            put(&mut t, &i.h.word(from, id, act, &text))
+        }
+        First::App { app } => {
+            // Bluetooth для папок надто повільний, а незнайомим і недозволеним кажемо лише «ні».
+            let ok = |i: &Inner| i.h.trusted(from) && i.h.app_ok(from, &app);
+            if !ok(i) || crate::discovery::is_bluetooth(&addr) { return put(&mut t, &1u8); }
+            let Some(mut f) = i.h.app(from, &app) else { return put(&mut t, &2u8) };
+            put(&mut t, &0u8)?;
+            // Мовчазний канал відпускаємо: той бік відкриє новий, коли треба.
+            t.sock.set_read_timeout(Some(Duration::from_secs(120)))?;
+            loop { let b = crate::wire::get_raw(&mut t)?; if !ok(i) || i.stop.load(SeqCst) { return Err(io::ErrorKind::PermissionDenied.into()); } let a = f(&b)?; if !ok(i) { return Err(io::ErrorKind::PermissionDenied.into()); } crate::wire::put_raw(&mut t, &a)?; }
+        }
+        First::Back { port } => {
+            if !i.h.trusted(from) || port < 1024 { return Err(io::ErrorKind::PermissionDenied.into()); }
+            let mut to = addr;
+            to.set_port(port);
+            put(&mut t, &TcpStream::connect_timeout(&to, Duration::from_secs(4)).is_ok())
+        }
+        First::Touch { version, name, word, feats } => {
+            let k = fresh(&t)?;
+            let ok = version == VERSION && i.h.touched(from, &names::plain(&name, 60), &word, k, feats);
+            put(&mut t, &ok.then(|| i.name.lock().unwrap().clone()))
         }
         First::Speed => {
             if !i.h.trusted(from) { return Err(io::ErrorKind::PermissionDenied.into()); }
@@ -176,7 +267,7 @@ fn connection(i: &Inner, mut s: TcpStream) -> io::Result<()> {
 fn control(i: &Inner, mut t: Tls, from: DeviceId, addr: SocketAddr, version: u32, name: String, commit: [u8; 32]) -> io::Result<()> {
     let nonce = random();
     let my = if i.h.hidden(from) { "khort".into() } else { i.name.lock().unwrap().clone() };
-    put(&mut t, &HelloBack { version: VERSION, name: my, nonce })?;
+    put(&mut t, &HelloBack { version: VERSION, name: my, nonce, feats: FEATS })?;
     if version != VERSION { return Ok(()); }
     let known = i.h.trusted(from);
     let o: Offer = get_max(&mut t, if known { MAX_MSG } else { MAX_STRANGER })?;
@@ -191,6 +282,7 @@ fn control(i: &Inner, mut t: Tls, from: DeviceId, addr: SocketAddr, version: u32
         total = total.checked_add(f.size).ok_or(io::ErrorKind::InvalidData)?;
         rel.push(p);
     }
+    let o_hold = o.hold;
     let key = *blake3::Hasher::new().update(&from.0).update(&serde_json::to_vec(&(&o.files, &o.text))?).finalize().as_bytes();
     let old = if o.text.is_none() { i.jobs.lock().unwrap().get(&key).cloned() } else { None };
     if old.as_ref().is_some_and(|j| j.cancelled.load(SeqCst)) {
@@ -241,6 +333,7 @@ fn control(i: &Inner, mut t: Tls, from: DeviceId, addr: SocketAddr, version: u32
             }
         }
     };
+    if j.paused.load(SeqCst) && !hold(i, &mut t, &j, key, o_hold)? { return Ok(()); }
     i.tokens.lock().unwrap().retain(|_, x| !Arc::ptr_eq(x, &j));
     j.hang_up();
     j.error.lock().unwrap().take();
@@ -276,7 +369,7 @@ fn control(i: &Inner, mut t: Tls, from: DeviceId, addr: SocketAddr, version: u32
         // Коли передачу вже підхопило нове з'єднання, старе мовчить.
         if !i.tokens.lock().unwrap().values().any(|x| Arc::ptr_eq(x, &j)) {
             if end == "відправник скасував" { i.jobs.lock().unwrap().remove(&key); j.hang_up(); j.clone().discard(); }
-            let why = if j.cancelled.load(SeqCst) { "скасовано".into() } else if !end.is_empty() { end.into() } else { j.error.lock().unwrap().clone().unwrap_or_else(|| "зв'язок обірвався".into()) };
+            let why = if j.cancelled.load(SeqCst) { "скасовано".into() } else if j.paused.load(SeqCst) && end.is_empty() { "пауза".into() } else if !end.is_empty() { end.into() } else { j.error.lock().unwrap().clone().unwrap_or_else(|| "зв'язок обірвався".into()) };
             i.h.failed(key, &why);
         }
         return Err(e);
@@ -291,6 +384,30 @@ fn control(i: &Inner, mut t: Tls, from: DeviceId, addr: SocketAddr, version: u32
         Err(e) => { i.h.failed(key, &e.to_string()); Some(e.to_string()) }
     };
     put(&mut t, &Finished { error })
+}
+/// Тримає відправника на паузі. true: продовжуємо, false: він пішов або все скасовано.
+fn hold(i: &Inner, t: &mut Tls, j: &Arc<Job>, key: [u8; 32], tell: bool) -> io::Result<bool> {
+    // Стара версія слова «пауза» від отримувача не знає: вона мовчки чекає на відповідь.
+    if tell { put(t, &Answer::Hold)?; }
+    let no = j.held.fetch_add(1, SeqCst) + 1;
+    let mut buf = [0];
+    let r = loop {
+        if j.cancelled.load(SeqCst) { i.jobs.lock().unwrap().remove(&key); let _ = reject(t, "скасовано"); break Ok(false); }
+        if !j.paused.load(SeqCst) { break Ok(true); }
+        if i.stop.load(SeqCst) || j.held.load(SeqCst) != no { break Ok(false); }
+        t.sock.set_read_timeout(Some(Duration::from_millis(200)))?;
+        match t.sock.peek(&mut buf) {
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+            Ok(n) if n > 0 => {
+                t.sock.set_read_timeout(Some(Duration::from_secs(5)))?;
+                if let Ok(Go::Cancel) = get_small(t) { i.jobs.lock().unwrap().remove(&key); j.clone().discard(); i.h.failed(key, "відправник скасував"); }
+                break Ok(false);
+            }
+            _ => break Ok(false),
+        }
+    };
+    t.sock.set_read_timeout(Some(Duration::from_secs(30)))?;
+    r
 }
 fn reject(t: &mut Tls, why: &str) -> io::Result<()> {
     put(t, &Answer::No(why.into()))?;
@@ -346,7 +463,7 @@ fn open_job(from: DeviceId, files: Vec<Entry>, rel: Vec<PathBuf>, key: &[u8; 32]
     let done = have.iter().filter(|h| !skip.contains(&h.0)).map(|&(f, c)| CHUNK.min(files[f as usize].size - c as u64 * CHUNK)).sum();
     // Уривки файлів, від яких тепер відмовились, не рахуємо.
     have.retain(|h| !skip.contains(&h.0));
-    Ok(Job { key: *key, dest, dup, mark, from, files, rel, stage, skip, have: Mutex::new((have, log)), done: AtomicU64::new(done), live: AtomicUsize::new(0), socks: Default::default(), cancelled: AtomicBool::new(false), error: Mutex::new(None) })
+    Ok(Job { key: *key, dest, dup, mark, from, files, rel, stage, skip, have: Mutex::new((have, log)), done: AtomicU64::new(done), live: AtomicUsize::new(0), socks: Default::default(), cancelled: AtomicBool::new(false), paused: AtomicBool::new(false), held: AtomicU64::new(0), error: Mutex::new(None) })
 }
 fn ranges(h: &HashSet<(u32, u32)>) -> Vec<(u32, u32, u32)> {
     let mut v: Vec<_> = h.iter().copied().collect();

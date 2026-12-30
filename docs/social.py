@@ -25,7 +25,7 @@ img.paste(logo, (64, 56), logo)
 d = ImageDraw.Draw(img)
 d.text((150, 90), "khort", font=font(600, 42), fill=WHITE, anchor="lm")
 x = 64
-d.text((x, 232), "Files from PC to PC,", font=font(600, 52), fill=WHITE, anchor="ls")
+d.text((x, 232), "Files to PC or phone,", font=font(600, 52), fill=WHITE, anchor="ls")
 d.text((x, 298), "no cloud", font=font(600, 52), fill=BLUE, anchor="ls")
 d.text((x + d.textlength("no cloud ", font=font(600, 52)), 298), "needed", font=font(600, 52), fill=WHITE, anchor="ls")
 for n, t in enumerate(("Wi-Fi, cable, VPN or Bluetooth.", "Encrypted, no account.")): d.text((x, 372 + n * 38), t, font=font(400, 27), fill=GREY, anchor="ls")

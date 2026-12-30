@@ -67,6 +67,8 @@ fn with_event_loop<R>(
 /// some events, but otherwise forwards events to the [`WinitApp`].
 struct WinitAppWrapper<T: WinitApp> {
     windows_next_repaint_times: HashMap<WindowId, Instant>,
+    /// khort: when each window was last asked to draw, see `soon`.
+    drawn: HashMap<WindowId, Instant>,
     winit_app: T,
     return_result: Result<(), crate::Error>,
     run_and_return: bool,
@@ -76,10 +78,18 @@ impl<T: WinitApp> WinitAppWrapper<T> {
     fn new(winit_app: T, run_and_return: bool) -> Self {
         Self {
             windows_next_repaint_times: HashMap::default(),
+            drawn: HashMap::default(),
             winit_app,
             return_result: Ok(()),
             run_and_return,
         }
+    }
+
+    /// khort: at most about 66 frames per second. Without this every mouse event over the window cost two or three frames.
+    fn soon(&self, window_id: &WindowId, at: Instant) -> Instant {
+        self.drawn
+            .get(window_id)
+            .map_or(at, |t| at.max(*t + std::time::Duration::from_millis(15)))
     }
 
     fn handle_event_result(
@@ -118,11 +128,12 @@ impl<T: WinitApp> WinitAppWrapper<T> {
             }
             EventResult::RepaintNext(window_id) => {
                 log::trace!("RepaintNext of {window_id:?}",);
-                self.windows_next_repaint_times
-                    .insert(window_id, Instant::now());
+                let at = self.soon(&window_id, Instant::now());
+                self.windows_next_repaint_times.insert(window_id, at);
                 event_result
             }
             EventResult::RepaintAt(window_id, repaint_time) => {
+                let repaint_time = self.soon(&window_id, repaint_time);
                 self.windows_next_repaint_times.insert(
                     window_id,
                     self.windows_next_repaint_times
@@ -176,6 +187,7 @@ impl<T: WinitApp> WinitAppWrapper<T> {
 
     fn check_redraw_requests(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+        let drawn = &mut self.drawn;
 
         self.windows_next_repaint_times
             .retain(|window_id, repaint_time| {
@@ -183,10 +195,12 @@ impl<T: WinitApp> WinitAppWrapper<T> {
                     return true; // not yet ready
                 }
 
-                event_loop.set_control_flow(ControlFlow::Poll);
+                // khort: `request_redraw` itself wakes the loop. With `Poll` a hidden window, which never gets its redraw, kept one core busy.
+                event_loop.set_control_flow(ControlFlow::Wait);
 
                 if let Some(window) = self.winit_app.window(*window_id) {
                     log::trace!("request_redraw for {window_id:?}");
+                    drawn.insert(*window_id, now);
                     window.request_redraw();
                 } else {
                     log::trace!("No window found for {window_id:?}");

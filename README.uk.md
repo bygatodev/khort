@@ -1,7 +1,7 @@
 <p align="center"><img src="assets/logo.svg" width="128" alt=""></p>
 <h1 align="center">Хорт</h1>
 <p align="center">Файли, текст і повідомлення між Windows, Linux та Android. Без хмари й облікових записів.<br><a href="README.md">In English</a></p>
-<p align="center"><a href="https://github.com/bygatodev/khort/releases/latest/download/khort-setup.exe"><img src="docs/download.uk.png" width="380" alt="Завантажити Хорт для Windows"></a> <a href="https://github.com/bygatodev/khort/releases/latest/download/khort-portable.zip"><img src="docs/get-portable.uk.png" width="380" alt="Завантажити портативну версію"></a></p>
+<p align="center"><a href="https://github.com/bygatodev/khort/releases/latest/download/khort-setup.exe"><img src="docs/download.uk.png" width="380" alt="Завантажити Хорт для Windows"></a> <a href="https://github.com/bygatodev/khort/releases/latest/download/khort-portable.zip"><img src="docs/get-portable.uk.png" width="380" alt="Завантажити портативну версію"></a> <a href="https://github.com/bygatodev/khort/releases/latest/download/khort-android.apk"><img src="docs/get-android.uk.png" width="380" alt="Завантажити Хорт для Android"></a> <a href="https://github.com/bygatodev/khort/releases/latest/download/khort-x86_64.AppImage"><img src="docs/get-linux.uk.png" width="380" alt="Завантажити Хорт для Linux"></a></p>
 <p align="center"><a href="#встановлення">Як встановити</a> · <a href="https://github.com/bygatodev/khort/releases">Що нового та всі версії</a></p>
 
 ![Хорт із пристроями в мережі](docs/devices.uk.png)
@@ -45,10 +45,10 @@
 | --- | --- | --- |
 | Інсталятор | [khort-setup.exe](https://github.com/bygatodev/khort/releases/latest/download/khort-setup.exe) | Запустіть. Права адміністратора не потрібні; Windows спитає про них один раз, якщо дозволите інсталятору відкрити брандмауер |
 | Портативна | [khort-portable.zip](https://github.com/bygatodev/khort/releases/latest/download/khort-portable.zip) | Розпакуйте й запустіть `khort.exe`. Налаштування лишаються в тій самій теці |
-| Android | `khort-android.apk` | Відкрийте на телефоні й дозвольте встановлення |
-| Ubuntu, Debian, Mint | `khort_amd64.deb` або `khort_arm64.deb` | `sudo apt install ./khort_amd64.deb` |
-| Будь-який Linux | `khort-x86_64.AppImage` або `khort-aarch64.AppImage` | Дозвольте запуск і запустіть |
-| Будь-який Linux без AppImage | `khort-linux-x86_64.tar.gz` | Розпакуйте й запустіть `./install.sh` |
+| Android | [khort-android.apk](https://github.com/bygatodev/khort/releases/latest/download/khort-android.apk) | Відкрийте на телефоні й дозвольте встановлення |
+| Ubuntu, Debian, Mint | [khort_amd64.deb](https://github.com/bygatodev/khort/releases/latest/download/khort_amd64.deb) або [khort_arm64.deb](https://github.com/bygatodev/khort/releases/latest/download/khort_arm64.deb) | `sudo apt install ./khort_amd64.deb` |
+| Будь-який Linux | [khort-x86_64.AppImage](https://github.com/bygatodev/khort/releases/latest/download/khort-x86_64.AppImage) або [khort-aarch64.AppImage](https://github.com/bygatodev/khort/releases/latest/download/khort-aarch64.AppImage) | Дозвольте запуск і запустіть |
+| Будь-який Linux без AppImage | [khort-linux-x86_64.tar.gz](https://github.com/bygatodev/khort/releases/latest/download/khort-linux-x86_64.tar.gz) або [khort-linux-aarch64.tar.gz](https://github.com/bygatodev/khort/releases/latest/download/khort-linux-aarch64.tar.gz) | Розпакуйте й запустіть `./install.sh` |
 
 Встановіть Хорт на обидва пристрої. Під час першої передачі звірте код на двох екранах, і більше нічого налаштовувати не треба.
 

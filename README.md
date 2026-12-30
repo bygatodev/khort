@@ -1,7 +1,7 @@
 <p align="center"><img src="assets/logo.svg" width="128" alt=""></p>
 <h1 align="center">khort</h1>
 <p align="center">Send files, text and messages between Windows, Linux and Android. No cloud, no account.<br><a href="README.uk.md">Українською</a></p>
-<p align="center"><a href="https://github.com/bygatodev/khort/releases/latest/download/khort-setup.exe"><img src="docs/download.png" width="380" alt="Download khort for Windows"></a> <a href="https://github.com/bygatodev/khort/releases/latest/download/khort-portable.zip"><img src="docs/get-portable.png" width="380" alt="Download the portable version"></a></p>
+<p align="center"><a href="https://github.com/bygatodev/khort/releases/latest/download/khort-setup.exe"><img src="docs/download.png" width="380" alt="Download khort for Windows"></a> <a href="https://github.com/bygatodev/khort/releases/latest/download/khort-portable.zip"><img src="docs/get-portable.png" width="380" alt="Download the portable version"></a> <a href="https://github.com/bygatodev/khort/releases/latest/download/khort-android.apk"><img src="docs/get-android.png" width="380" alt="Download khort for Android"></a> <a href="https://github.com/bygatodev/khort/releases/latest/download/khort-x86_64.AppImage"><img src="docs/get-linux.png" width="380" alt="Download khort for Linux"></a></p>
 <p align="center"><a href="#install">How to install</a> · <a href="https://github.com/bygatodev/khort/releases">What's new and all versions</a></p>
 
 ![khort with devices on the network](docs/devices.png)
@@ -47,10 +47,10 @@ All files are in the [latest release](https://github.com/bygatodev/khort/release
 | --- | --- | --- |
 | Installer | [khort-setup.exe](https://github.com/bygatodev/khort/releases/latest/download/khort-setup.exe) | Run it. Administrator rights are not needed; Windows asks for them once if you let the installer open the firewall |
 | Portable | [khort-portable.zip](https://github.com/bygatodev/khort/releases/latest/download/khort-portable.zip) | Unpack and run `khort.exe`. Settings stay in the same folder |
-| Android | `khort-android.apk` | Open it on the phone and allow the installation |
-| Ubuntu, Debian, Mint | `khort_amd64.deb` or `khort_arm64.deb` | `sudo apt install ./khort_amd64.deb` |
-| Any Linux | `khort-x86_64.AppImage` or `khort-aarch64.AppImage` | Make it executable and run |
-| Any Linux, no AppImage | `khort-linux-x86_64.tar.gz` | Unpack and run `./install.sh` |
+| Android | [khort-android.apk](https://github.com/bygatodev/khort/releases/latest/download/khort-android.apk) | Open it on the phone and allow the installation |
+| Ubuntu, Debian, Mint | [khort_amd64.deb](https://github.com/bygatodev/khort/releases/latest/download/khort_amd64.deb) or [khort_arm64.deb](https://github.com/bygatodev/khort/releases/latest/download/khort_arm64.deb) | `sudo apt install ./khort_amd64.deb` |
+| Any Linux | [khort-x86_64.AppImage](https://github.com/bygatodev/khort/releases/latest/download/khort-x86_64.AppImage) or [khort-aarch64.AppImage](https://github.com/bygatodev/khort/releases/latest/download/khort-aarch64.AppImage) | Make it executable and run |
+| Any Linux, no AppImage | [khort-linux-x86_64.tar.gz](https://github.com/bygatodev/khort/releases/latest/download/khort-linux-x86_64.tar.gz) or [khort-linux-aarch64.tar.gz](https://github.com/bygatodev/khort/releases/latest/download/khort-linux-aarch64.tar.gz) | Unpack and run `./install.sh` |
 
 Install khort on both devices. On the first transfer compare the code on the two screens, and that is all the setup there is.
 

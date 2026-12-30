@@ -18,11 +18,13 @@ I={
 'win':f'<g {S}><rect x="8" y="12" width="64" height="56" rx="8"/><path d="M8 28h64"/></g><g fill="{K}"><circle cx="19" cy="20.5" r="3"/><circle cx="29" cy="20.5" r="3"/></g>',
 'usb':f'<g {S}><rect x="22" y="30" width="36" height="44" rx="8"/><path d="M29 30V8h22v22"/></g>',
 'phone':f'<g {S}><rect x="20" y="6" width="40" height="68" rx="9"/><path d="M36 62h8"/></g>',
-'term':f'<g {S}><rect x="8" y="12" width="64" height="56" rx="8"/><path d="M22 30l11 10-11 10M42 51h15"/></g>'}
+'term':f'<g {S}><rect x="8" y="12" width="64" height="56" rx="8"/><path d="M22 30l11 10-11 10M42 51h15"/></g>',
+'box':f'<g {S}><path d="M40 7l29 16v34L40 73 11 57V23zM11 23l29 16 29-16M40 39v34M25 15l29 16"/></g>'}
 B=[('download','win','Windows','10 and 11, no admin rights','Windows','10 та 11, без прав адміна'),
 ('get-portable','usb','Portable','A zip, nothing to install','Портативна','Архів, без встановлення'),
 ('get-android','phone','Android','8 and newer, APK file','Android','8 і новіші, файл APK'),
-('get-linux','term','Linux','AppImage for x86_64','Linux','AppImage для x86_64')]
+('get-deb','box','Linux .deb','Ubuntu, Debian, Mint','Linux .deb','Ubuntu, Debian, Mint'),
+('get-linux','term','Linux AppImage','Any other system','Linux AppImage','Будь-яка інша система')]
 def make(out,left,title,sub,right=None):
     t,w=text(title,160,75,50,600,K); s,w2=text(sub,160,124,31,400,K); assert max(w,w2)+160<(740 if not right else 650),(title,w,w2)
     r=f'<g transform="translate(628,44)">{I[right]}</g>' if right else ''

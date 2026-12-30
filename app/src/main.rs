@@ -147,12 +147,54 @@ fn beep() {
     #[cfg(windows)]
     { #[link(name = "user32")] extern "system" { fn MessageBeep(t: u32) -> i32; } unsafe { MessageBeep(0x40); } }
 }
+/// Замок єдиної копії. Відпускаємо його до виходу: процес, що завис у драйвері, інакше тримав би його до перезавантаження ПК.
+static LOCK: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+/// Вихід. Сокети, Bluetooth і замок закриваємо самі й по черзі, але довго не чекаємо:
+/// незавершений запит до драйвера не має тримати програму.
+fn leave(e: &Arc<Engine>, code: i32) -> ! {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let e = e.clone();
+    std::thread::spawn(move || {
+        e.shutdown();
+        #[cfg(windows)]
+        win::rest();
+        let _ = tx.send(());
+    });
+    let _ = rx.recv_timeout(Duration::from_secs(4));
+    if let Ok(mut l) = LOCK.lock() { *l = None; }
+    // Без прощання з бібліотеками: саме там зависали драйвери.
+    #[cfg(windows)]
+    win::gone(code);
+    std::process::exit(code)
+}
+/// Стати єдиною копією. None: працює інша, і вона вже забрала наші файли.
+/// Замок може тримати й копія, що зависла на виході: вона не відповідає, тож беремо наступний.
+fn alone(dir: &Path, files: &[PathBuf], to: Option<&str>) -> Option<std::fs::File> {
+    for n in ["lock", "lock2", "lock3"] {
+        // Замка немає де створити: краще працювати без нього, ніж не працювати.
+        let f = std::fs::File::create(dir.join(n)).ok()?;
+        if matches!(fs4::fs_std::FileExt::try_lock_exclusive(&f), Ok(true)) { return Some(f); }
+        let Some(p) = hand_over(dir, files, to) else { return None };
+        let end = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < end {
+            if !p.exists() { return None; }
+            // Попередня саме закрилася: займаємо її місце.
+            if matches!(fs4::fs_std::FileExt::try_lock_exclusive(&f), Ok(true)) { let _ = std::fs::remove_file(p); return Some(f); }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = std::fs::remove_file(p);
+    }
+    None
+}
 /// Друга копія лише передає файли першій через теку й закривається.
-fn hand_over(dir: &Path, files: &[PathBuf], to: Option<&str>) {
+fn hand_over(dir: &Path, files: &[PathBuf], to: Option<&str>) -> Option<PathBuf> {
     let d = dir.join("inbox");
     let _ = std::fs::create_dir_all(&d);
     let n = format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
-    if let Ok(b) = serde_json::to_vec(&(files, to)) { if std::fs::write(d.join(format!("{n}.tmp")), b).is_ok() { let _ = std::fs::rename(d.join(format!("{n}.tmp")), d.join(format!("{n}.json"))); } }
+    let out = d.join(format!("{n}.json"));
+    std::fs::write(d.join(format!("{n}.tmp")), serde_json::to_vec(&(files, to)).ok()?).ok()?;
+    std::fs::rename(d.join(format!("{n}.tmp")), &out).ok()?;
+    Some(out)
 }
 type Inbox = std::collections::BTreeMap<Option<String>, Vec<PathBuf>>;
 fn take_inbox(dir: &Path) -> Option<Inbox> {
@@ -185,8 +227,7 @@ fn background(e: Arc<Engine>, sh: Arc<Shared>, dir: PathBuf) {
             sh.quit.store(true, SeqCst);
             #[cfg(windows)]
             win::tray_off(sh.tray.load(SeqCst));
-            e.shutdown();
-            std::process::exit(0);
+            leave(&e, 0);
         }
         // Провідник запускає khort окремо для кожного файлу: збираємо їх разом.
         if let Some(v) = if fresh { take_inbox(&dir) } else { None } { let p = pending.get_or_insert((Inbox::new(), Instant::now())); for (k, f) in v { p.0.entry(k).or_default().extend(f); } p.1 = Instant::now(); }
@@ -374,8 +415,8 @@ fn main() {
     }
     let to = args.iter().position(|a| a == "--to").and_then(|i| args.get(i + 1)).cloned();
     let files: Vec<PathBuf> = args.iter().filter(|a| !a.starts_with("--") && Some(*a) != to.as_ref()).map(PathBuf::from).filter_map(|p| std::path::absolute(p).ok()).filter(|p| p.exists()).collect();
-    let lock = std::fs::File::create(dir.join("lock"));
-    if let Ok(f) = &lock { if !matches!(fs4::fs_std::FileExt::try_lock_exclusive(f), Ok(true)) { return hand_over(&dir, &files, to.as_deref()); } }
+    let Some(lock) = alone(&dir, &files, to.as_deref()) else { return };
+    *LOCK.lock().unwrap() = Some(lock);
     let _ = take_inbox(&dir);
     let _ = std::fs::remove_file(dir.join("inbox").join("quit"));
     report::arm(&dir);
@@ -463,9 +504,8 @@ fn main() {
         #[cfg(not(windows))]
         eprintln!("{x}");
     }
-    engine.shutdown();
     // Незавершені потоки мережі не мають тримати програму.
-    std::process::exit(r.is_err() as i32);
+    leave(&engine, r.is_err() as i32)
 }
 
 #[cfg(test)]

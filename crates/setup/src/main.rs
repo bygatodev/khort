@@ -87,7 +87,17 @@ fn quiet_others() {
         while !v.is_empty() && !all().is_empty() && Instant::now() < end { std::thread::sleep(Duration::from_millis(250)); }
     }
 }
+/// Куди відсунути зайняту програму: файл із попереднього разу ще може тримати завислий процес.
+fn aside(dir: &Path) -> Option<PathBuf> { (0..20).map(|n| dir.join(format!("khort-old{n}.exe"))).find(|p| { let _ = std::fs::remove_file(p); !p.exists() }) }
+/// Поставити нову програму на місце старої. Не вийшло: стара лишається, як була.
+fn swap(new: &Path, exe: &Path) -> std::io::Result<()> {
+    let Err(e) = std::fs::rename(new, exe) else { return Ok(()) };
+    let Some(old) = exe.parent().and_then(aside).filter(|_| exe.is_file()) else { return Err(e) };
+    std::fs::rename(exe, &old)?;
+    std::fs::rename(new, exe).inspect_err(|_| { let _ = std::fs::rename(&old, exe); })
+}
 fn install(dir: &Path, args: &[&str]) -> Result<(), String> {
+    for n in 0..20 { let _ = std::fs::remove_file(dir.join(format!("khort-old{n}.exe"))); }
     if TRIAL { quiet_others(); }
     let exe = dir.join("khort.exe");
     // Запущену програму Windows не дає відкрити на запис.
@@ -96,7 +106,8 @@ fn install(dir: &Path, args: &[&str]) -> Result<(), String> {
         let _ = Command::new(&exe).arg("--quit").spawn();
         let end = Instant::now() + Duration::from_secs(10);
         while busy() && Instant::now() < end { std::thread::sleep(Duration::from_millis(200)); }
-        if busy() { return Err(t("khort зараз працює. Закрийте його через значок біля годинника й спробуйте ще раз.", "khort is running. Quit it from the icon near the clock and try again.").into()); }
+        // Далі ставимо й так. Копія могла зависнути на виході в драйвері, і тоді її не закрити до перезавантаження,
+        // а перейменувати запущену програму Windows дозволяє.
     }
     let disk = |e: std::io::Error| format!("{}: {e}", t("Не вдалося записати файли", "Could not write the files"));
     std::fs::create_dir_all(dir).map_err(disk)?;
@@ -105,7 +116,7 @@ fn install(dir: &Path, args: &[&str]) -> Result<(), String> {
     // Попередня програма лишається поруч: до неї можна повернутись із налаштувань.
     let old = version(ID).filter(|v| v != env!("CARGO_PKG_VERSION"));
     if let (Some(v), true) = (&old, exe.is_file()) { if std::fs::copy(&exe, dir.join("khort-prev.exe")).is_ok() { let _ = std::fs::write(dir.join("prev.txt"), v); } }
-    let put = || -> std::io::Result<()> { let mut f = std::fs::File::create(&new)?; std::io::Write::write_all(&mut f, EXE)?; f.sync_all()?; drop(f); std::fs::rename(&new, &exe) };
+    let put = || -> std::io::Result<()> { let mut f = std::fs::File::create(&new)?; std::io::Write::write_all(&mut f, EXE)?; f.sync_all()?; drop(f); swap(&new, &exe) };
     put().map_err(|e| { let _ = std::fs::remove_file(&new); disk(e) })?;
     let _ = std::fs::write(dir.join("LICENSES.txt"), LICENSES);
     if cfg!(windows) {

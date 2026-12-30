@@ -1248,7 +1248,7 @@ dependencies = [
 
 [[package]]
 name = "khort-android"
-version = "4.1.0"
+version = "4.1.1"
 dependencies = [
  "android_logger",
  "ed25519-compact",
@@ -1268,7 +1268,7 @@ dependencies = [
 
 [[package]]
 name = "khort-core"
-version = "4.1.0"
+version = "4.1.1"
 dependencies = [
  "blake3",
  "fs4",

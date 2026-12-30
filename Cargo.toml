@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/khort-core", "crates/bridge", "app"]
 exclude = ["vendor/eframe", "crates/setup", "crates/key"]
 [workspace.package]
-version = "4.1.0"
+version = "4.1.1"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["gato"]

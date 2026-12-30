@@ -1,8 +1,10 @@
+uk Програма надійно закривається, а нова версія ставиться, навіть якщо стара зависла
 uk Працює на Windows, Android і Linux: телефон і ПК знаходять одне одного самі, навіть без спільного Wi-Fi
 uk Чат: відповідь на повідомлення, виправлення й видалення в обох. Захищений режим: вас бачать лише довірені
 uk Паузу може зробити й той, хто отримує, а з LocalSend можна прийняти лише потрібні файли
 uk Вікна пам'ятають розмір і місце, є масштаб, а у спокої програма менше навантажує процесор
 uk Нові версії з GitHub ставляться кнопкою на всіх системах, а у Windows можна повернути й попередню
+en The app closes reliably, and a new version installs even if the old copy is stuck
 en Works on Windows, Android and Linux: phone and PC find each other by themselves, even without shared Wi-Fi
 en Chat: reply to a message, edit it or delete it for both. Protected mode: only trusted devices see you
 en The receiver can pause too, and from LocalSend you can take only the files you need

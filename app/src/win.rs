@@ -95,6 +95,21 @@ pub fn show_progress(p: Option<(u64, u64)>, tray: isize, tip: &str) {
 }
 /// Прибирає значок біля годинника перед виходом.
 pub fn tray_off(tray: isize) { if tray != 0 { let n = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: HWND(tray as *mut _), uID: 1, ..Default::default() }; unsafe { let _ = Shell_NotifyIconW(NIM_DELETE, &n); } } }
+static OS: OnceLock<Weak<Os>> = OnceLock::new();
+/// Перед виходом: зупинити Bluetooth і Wi-Fi Direct самим, а не лишати це Windows посеред завершення процесу.
+pub fn rest() {
+    mta();
+    let Some(o) = OS.get().and_then(|o| o.upgrade()) else { return };
+    o.bluetooth_on(false);
+    o.say(None);
+}
+/// Завершити процес одразу, не чекаючи, поки попрощаються драйвери й бібліотеки.
+pub fn gone(code: i32) {
+    #[link(name = "kernel32")]
+    extern "system" { fn GetCurrentProcess() -> isize; fn TerminateProcess(h: isize, code: u32) -> i32; }
+    // SAFETY: псевдоописувач власного процесу.
+    unsafe { TerminateProcess(GetCurrentProcess(), code as u32); }
+}
 /// Не засинати, поки триває передача. Викликати частіше, ніж раз на хвилину.
 pub fn battery() -> bool { unsafe { let mut s = Default::default(); windows::Win32::System::Power::GetSystemPowerStatus(&mut s).is_ok() && s.BatteryFlag & 128 == 0 && s.BatteryFlag != 255 } }
 pub fn stay_awake() { unsafe { let _ = windows::Win32::System::Power::SetThreadExecutionState(windows::Win32::System::Power::ES_SYSTEM_REQUIRED); } }
@@ -330,7 +345,7 @@ pub fn uninstall(purge: bool, quiet: bool) {
     // Себе запущеним не видалити: це за мить зробить командний рядок. Лише власний файл і порожня тека.
     if let Some(d) = installed.filter(|d| Path::new(&exe()).parent() == Some(Path::new(d))) {
         if !d.contains(['%', '"', '&', '^']) {
-            let _ = Command::new("cmd").raw_arg(format!("/c ping -n 3 127.0.0.1 >nul & del /q \"{d}\\khort.exe\" \"{d}\\khort-prev.exe\" \"{d}\\prev.txt\" \"{d}\\LICENSES.txt\" & rmdir \"{d}\"")).current_dir(std::env::temp_dir()).creation_flags(NO_WINDOW).spawn();
+            let _ = Command::new("cmd").raw_arg(format!("/c ping -n 3 127.0.0.1 >nul & del /q \"{d}\\khort.exe\" \"{d}\\khort-prev.exe\" \"{d}\\khort-old*.exe\" \"{d}\\prev.txt\" \"{d}\\LICENSES.txt\" & rmdir \"{d}\"")).current_dir(std::env::temp_dir()).creation_flags(NO_WINDOW).spawn();
         }
     }
 }
@@ -424,7 +439,7 @@ use khort_core::air::block;
 
 impl Os {
     pub fn new() -> Arc<Self> { Arc::new(Self { eng: OnceLock::new(), bt: Default::default(), joined: Mutex::new(None), on: AtomicBool::new(false), mac: AtomicU64::new(0), air: Default::default(), before: Mutex::new(None) }) }
-    pub fn attach(self: &Arc<Self>, e: &Arc<Engine>) { let _ = self.eng.set(Arc::downgrade(e)); }
+    pub fn attach(self: &Arc<Self>, e: &Arc<Engine>) { let _ = self.eng.set(Arc::downgrade(e)); let _ = OS.set(Arc::downgrade(self)); }
     pub fn bluetooth_on(self: &Arc<Self>, on: bool) {
         if self.on.swap(on, SeqCst) == on { return; }
         if !on { let mut b = self.bt.lock().unwrap(); b.keep.clear(); b.near.clear(); if let Some((_, p)) = b.ad.take() { let _ = p.Stop(); } self.mac.store(0, SeqCst); return; }
